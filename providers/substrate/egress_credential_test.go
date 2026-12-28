@@ -10,6 +10,7 @@ import (
 
 	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
 	"github.com/orka-agents/orka-workspace/providers/internal/kit"
+	"github.com/orka-agents/orka-workspace/providers/internal/kit/kittest"
 	pb "github.com/orka-agents/orka-workspace/providers/substrate/nativepb"
 	sdk "github.com/orka-agents/orka-workspace/sdk"
 	"google.golang.org/protobuf/proto"
@@ -193,7 +194,7 @@ func TestReconcilerRevokesWithdrawnCredentialInjectionWhenObservationFails(t *te
 	if len(native.egress[actor].GetRules()) == 0 || record.EgressDenyAll {
 		t.Fatal("fixture did not apply credential effects")
 	}
-	workspace := bindingWorkspace(t, c, request.Key)
+	workspace := kittest.Workspace(t, c, request.Key)
 	withdrawn := &ExecutionWorkspaceReconciler{Client: c, Control: native, Config: Config{RouterEndpoint: fixtureRouter}}
 	_, _ = withdrawn.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(workspace)})
 	if rules := native.egress[actor].GetRules(); len(rules) != 0 {
@@ -237,7 +238,7 @@ func TestReconcilerRevokesCredentialsInvalidatedByReservedHeaders(t *testing.T) 
 		t.Fatal(err)
 	}
 	r := &ExecutionWorkspaceReconciler{Client: c, Control: native, Config: credentialConfig()}
-	_, _ = r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(bindingWorkspace(t, c, request.Key))})
+	_, _ = r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(kittest.Workspace(t, c, request.Key))})
 	if rules := native.egress[actor].GetRules(); len(rules) != 0 {
 		t.Fatalf("a now-reserved credential header kept gateway effects applied: %v", rules)
 	}
@@ -317,7 +318,7 @@ func TestReconcilerRevokesWithdrawnCredentialInjectionWithoutAdmission(t *testin
 	if len(native.egress[actor].GetRules()) == 0 || record.EgressDenyAll {
 		t.Fatal("fixture did not apply credential effects")
 	}
-	workspace := bindingWorkspace(t, c, request.Key)
+	workspace := kittest.Workspace(t, c, request.Key)
 	if workspace.Spec.DesiredState != api.ExecutionWorkspaceDesiredReady || workspace.Spec.Retirement != nil || kit.Retiring(workspace) {
 		t.Fatal("fixture must have no maintenance intent")
 	}
@@ -325,10 +326,10 @@ func TestReconcilerRevokesWithdrawnCredentialInjectionWithoutAdmission(t *testin
 	if err := c.Status().Update(t.Context(), workspace); err != nil {
 		t.Fatal(err)
 	}
-	if kit.CurrentlyAdmitted(bindingWorkspace(t, c, request.Key)) {
+	if kit.CurrentlyAdmitted(kittest.Workspace(t, c, request.Key)) {
 		t.Fatal("fixture must not be admitted")
 	}
-	before := bindingWorkspace(t, c, request.Key)
+	before := kittest.Workspace(t, c, request.Key)
 	boots := native.boots
 	withdrawn := &ExecutionWorkspaceReconciler{Client: c, Control: native, Config: Config{RouterEndpoint: fixtureRouter}}
 	if _, err := withdrawn.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(workspace)}); err == nil || !strings.Contains(err.Error(), "not configured") {
@@ -340,7 +341,7 @@ func TestReconcilerRevokesWithdrawnCredentialInjectionWithoutAdmission(t *testin
 	if _, revoked, err := d.readForEgressRevocation(t.Context(), request.Key); err != nil || !revoked.EgressDenyAll {
 		t.Fatalf("revocation was not journaled: %v", err)
 	}
-	if native.boots != boots || !reflect.DeepEqual(bindingWorkspace(t, c, request.Key).Status, before.Status) {
+	if native.boots != boots || !reflect.DeepEqual(kittest.Workspace(t, c, request.Key).Status, before.Status) {
 		t.Fatal("not-admitted reconciliation started the Actor or published lifecycle status")
 	}
 	// Once revoked, the not-admitted path is idempotent and quiet.
@@ -401,7 +402,7 @@ func timeOutBoot(t *testing.T, d *Lifecycle, key sdk.AllocationKey) {
 func TestDisabledReconcilerRevokesWithdrawnCredentialsOfTimedOutActor(t *testing.T) {
 	c, native, request, d, actor := readyCredentialAllocation(t)
 	timeOutBoot(t, d, request.Key)
-	workspace := bindingWorkspace(t, c, request.Key)
+	workspace := kittest.Workspace(t, c, request.Key)
 	provider := &api.ExecutionWorkspaceProvider{}
 	if err := c.Get(t.Context(), client.ObjectKey{Name: workspace.Spec.ProviderBinding.Name}, provider); err != nil {
 		t.Fatal(err)
@@ -424,7 +425,7 @@ func TestDisabledReconcilerRevokesWithdrawnCredentialsOfTimedOutActor(t *testing
 	if live, err := d.actor(t.Context(), record); err != nil || live == nil {
 		t.Fatalf("fixture Actor must still exist: %v", err)
 	}
-	if got := bindingWorkspace(t, c, request.Key).Status.State; got != api.ExecutionWorkspaceStateFailed {
+	if got := kittest.Workspace(t, c, request.Key).Status.State; got != api.ExecutionWorkspaceStateFailed {
 		t.Fatalf("workspace state = %q, want Failed", got)
 	}
 	// Once revoked, the failed instance reconciles quietly.
@@ -442,7 +443,7 @@ func TestFailedInstanceCleanupProceedsUnderWithdrawnCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	workspace := bindingWorkspace(t, c, request.Key)
+	workspace := kittest.Workspace(t, c, request.Key)
 	workspace.Spec.Retirement = &api.WorkloadRetirement{Sequence: request.Sequence, Identity: record.Observation.Identity, Action: api.WorkloadRetirementStop}
 	status := workspace.Status.DeepCopy()
 	if err := c.Update(t.Context(), workspace); err != nil {
@@ -474,7 +475,7 @@ func TestStalledRetirementRevokesWithdrawnCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	workspace := bindingWorkspace(t, c, request.Key)
+	workspace := kittest.Workspace(t, c, request.Key)
 	workspace.Spec.Retirement = &api.WorkloadRetirement{Sequence: request.Sequence, Identity: record.Observation.Identity, Action: api.WorkloadRetirementStop}
 	status := workspace.Status.DeepCopy()
 	if err := c.Update(t.Context(), workspace); err != nil {
@@ -565,7 +566,7 @@ func disableBindingProvider(t *testing.T, c client.Client, workspace *api.Execut
 // withdrawn credential configuration must still become deny-all.
 func TestDisabledReconcilerRevokesWithdrawnCredentialsOfBootingActor(t *testing.T) {
 	c, native, request, d, actor := bootingCredentialAllocation(t)
-	workspace := bindingWorkspace(t, c, request.Key)
+	workspace := kittest.Workspace(t, c, request.Key)
 	disableBindingProvider(t, c, workspace)
 	withdrawn := &ExecutionWorkspaceReconciler{Client: c, Control: native, Config: Config{RouterEndpoint: fixtureRouter}}
 	for range 3 {
@@ -587,7 +588,7 @@ func TestFailingRetirementRevokesWithdrawnCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	workspace := bindingWorkspace(t, c, request.Key)
+	workspace := kittest.Workspace(t, c, request.Key)
 	workspace.Spec.Retirement = &api.WorkloadRetirement{Sequence: request.Sequence, Identity: record.Observation.Identity, Action: api.WorkloadRetirementStop}
 	status := workspace.Status.DeepCopy()
 	if err := c.Update(t.Context(), workspace); err != nil {

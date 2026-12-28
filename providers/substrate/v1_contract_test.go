@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/orka-agents/orka-workspace/providers/internal/kit"
+	"github.com/orka-agents/orka-workspace/providers/internal/kit/kittest"
 
 	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
 	pb "github.com/orka-agents/orka-workspace/providers/substrate/nativepb"
@@ -310,7 +311,7 @@ func TestLegacyV010ProviderStateFailsClosedWithClearCondition(t *testing.T) {
 	if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: kit.WorkspaceKey(request.Key)}); !errors.Is(err, errLegacyNativeState) {
 		t.Fatalf("reconcile adopted legacy state: %v", err)
 	}
-	workspace := bindingWorkspace(t, c, request.Key)
+	workspace := kittest.Workspace(t, c, request.Key)
 	provisioned := sdk.FindCondition(workspace.Status.Conditions, string(api.ConditionWorkspaceProvisioned))
 	if provisioned == nil || provisioned.Reason != legacyNativeStateReason || !strings.Contains(provisioned.Message, "reinstall Agent Substrate v1.0.0") || provisioned.Status != metav1.ConditionUnknown {
 		t.Fatalf("legacy state condition is not explicit: %+v", provisioned)

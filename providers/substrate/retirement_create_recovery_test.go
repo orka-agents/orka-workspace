@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/orka-agents/orka-workspace/providers/internal/kit"
+	"github.com/orka-agents/orka-workspace/providers/internal/kit/kittest"
 
 	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
 	pb "github.com/orka-agents/orka-workspace/providers/substrate/nativepb"
@@ -126,7 +127,7 @@ func interruptedResourceCreate(t *testing.T, resource, failure string) (client.C
 
 func authorizeInterruptedDeletion(t *testing.T, c client.Client, request sdk.WorkloadRequest, record *journalRecord) *api.ExecutionWorkspace {
 	t.Helper()
-	workspace := bindingWorkspace(t, c, request.Key)
+	workspace := kittest.Workspace(t, c, request.Key)
 	workspace.Spec.DesiredState = api.ExecutionWorkspaceDesiredDeleted
 	workspace.Spec.Retirement = &api.WorkloadRetirement{Sequence: request.Sequence, Identity: record.Observation.Identity, Action: api.WorkloadRetirementDelete}
 	if err := sdk.ValidateWorkloadRetirement(&request, &record.Observation, workspace.Spec.Retirement, api.WorkloadRetirementStop); err != nil {
@@ -180,7 +181,7 @@ func TestLostCreatedResourceCancellationFullReconcile(t *testing.T) {
 					if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(workspace)}); err != nil {
 						t.Fatal(err)
 					}
-					workspace = bindingWorkspace(t, c, request.Key)
+					workspace = kittest.Workspace(t, c, request.Key)
 					d := driver(wrapped, native)
 					d.control = control
 					if _, err := d.EnsureAllocation(t.Context(), request); err != nil {
@@ -313,7 +314,7 @@ func TestLostCreatedResourceRetirementFailsClosed(t *testing.T) {
 						if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(workspace)}); err != nil {
 							t.Fatal(err)
 						}
-						workspace = bindingWorkspace(t, c, request.Key)
+						workspace = kittest.Workspace(t, c, request.Key)
 						if workspace.Status.State == api.ExecutionWorkspaceStateDeleted {
 							break
 						}

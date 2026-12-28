@@ -12,6 +12,7 @@ import (
 
 	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
 	"github.com/orka-agents/orka-workspace/providers/internal/kit"
+	"github.com/orka-agents/orka-workspace/providers/internal/kit/kittest"
 	sdk "github.com/orka-agents/orka-workspace/sdk"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -163,11 +164,11 @@ func warmAttach(t *testing.T, variant string) (*ExecutionWorkspaceReconciler, cl
 		if _, err := r.Reconcile(t.Context(), key); err != nil {
 			t.Fatal(err)
 		}
-		if workspace := bindingWorkspace(t, c, request.Key); workspace.Status.State == api.ExecutionWorkspaceStateReady {
+		if workspace := kittest.Workspace(t, c, request.Key); workspace.Status.State == api.ExecutionWorkspaceStateReady {
 			break
 		}
 	}
-	workspace := bindingWorkspace(t, c, request.Key)
+	workspace := kittest.Workspace(t, c, request.Key)
 	if workspace.Status.State != api.ExecutionWorkspaceStateReady {
 		t.Fatalf("fixture workspace is %s, want Ready", workspace.Status.State)
 	}
@@ -179,7 +180,7 @@ func warmAttach(t *testing.T, variant string) (*ExecutionWorkspaceReconciler, cl
 	if err := c.Update(t.Context(), workspace); err != nil {
 		t.Fatal(err)
 	}
-	workspace = bindingWorkspace(t, c, request.Key)
+	workspace = kittest.Workspace(t, c, request.Key)
 	sdk.SetCondition(&workspace.Status.Conditions, metav1.Condition{Type: string(api.ConditionWorkspaceAdmitted), Status: metav1.ConditionTrue, Reason: string(api.ReasonReady), ObservedGeneration: workspace.Generation})
 	if err := c.Status().Update(t.Context(), workspace); err != nil {
 		t.Fatal(err)
@@ -229,7 +230,7 @@ func TestWarmAttachPassBudget(t *testing.T) {
 
 func requireWarmReady(t *testing.T, c client.Client, request sdk.WorkloadRequest) *api.ExecutionWorkspace {
 	t.Helper()
-	workspace := bindingWorkspace(t, c, request.Key)
+	workspace := kittest.Workspace(t, c, request.Key)
 	if workspace.Status.ObservedGeneration != workspace.Generation || workspace.Status.AttachedEpoch != workspace.Spec.AttachmentEpoch ||
 		workspace.Status.Allocation == nil || workspace.Status.Allocation.State != sdk.AllocationReady || workspace.Status.Allocation.Startup == nil ||
 		!sdk.ConditionIsTrue(workspace.Status.Conditions, string(api.ConditionWorkspaceDataPlaneReady)) {
@@ -270,7 +271,7 @@ func TestWarmAttachFallsBackToTheFullPassOnAnyChange(t *testing.T) {
 		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: kit.WorkspaceKey(request.Key)}); err == nil {
 			t.Fatal("an Actor whose version moved after its challenge stayed Ready")
 		}
-		if workspace := bindingWorkspace(t, c, request.Key); workspace.Status.Allocation.State == sdk.AllocationReady || sdk.ConditionIsTrue(workspace.Status.Conditions, string(api.ConditionWorkspaceDataPlaneReady)) {
+		if workspace := kittest.Workspace(t, c, request.Key); workspace.Status.Allocation.State == sdk.AllocationReady || sdk.ConditionIsTrue(workspace.Status.Conditions, string(api.ConditionWorkspaceDataPlaneReady)) {
 			t.Fatal("a changed process was published as Ready")
 		}
 	})
@@ -301,7 +302,7 @@ func TestWarmAttachFallsBackToTheFullPassOnAnyChange(t *testing.T) {
 	})
 	t.Run("withdrawn admission", func(t *testing.T) {
 		r, c, _, request, _ := warmAttach(t, "private")
-		workspace := bindingWorkspace(t, c, request.Key)
+		workspace := kittest.Workspace(t, c, request.Key)
 		workspace.Spec.CoreAdmission.AdmittedGeneration--
 		if err := c.Update(t.Context(), workspace); err != nil {
 			t.Fatal(err)
@@ -309,7 +310,7 @@ func TestWarmAttachFallsBackToTheFullPassOnAnyChange(t *testing.T) {
 		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: kit.WorkspaceKey(request.Key)}); err != nil {
 			t.Fatal(err)
 		}
-		if workspace := bindingWorkspace(t, c, request.Key); workspace.Status.ObservedGeneration == workspace.Generation && workspace.Status.AttachedEpoch != 0 {
+		if workspace := kittest.Workspace(t, c, request.Key); workspace.Status.ObservedGeneration == workspace.Generation && workspace.Status.AttachedEpoch != 0 {
 			t.Fatal("an unadmitted generation was acknowledged")
 		}
 	})
@@ -340,7 +341,7 @@ func TestWarmAttachFallsBackToTheFullPassOnAnyChange(t *testing.T) {
 		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: kit.WorkspaceKey(request.Key)}); err == nil {
 			t.Fatal("a workspace whose provider was disabled during observation must fail admission")
 		}
-		if workspace := bindingWorkspace(t, c, request.Key); workspace.Status.Allocation.State == sdk.AllocationReady || sdk.ConditionIsTrue(workspace.Status.Conditions, string(api.ConditionWorkspaceDataPlaneReady)) {
+		if workspace := kittest.Workspace(t, c, request.Key); workspace.Status.Allocation.State == sdk.AllocationReady || sdk.ConditionIsTrue(workspace.Status.Conditions, string(api.ConditionWorkspaceDataPlaneReady)) {
 			t.Fatal("a workspace whose provider was disabled during observation was published Ready")
 		}
 	})

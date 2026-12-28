@@ -1,4 +1,6 @@
-package sandbox
+// Copyright (c) 2026. MIT License - see LICENSE file for details.
+
+package kittest
 
 import (
 	"errors"
@@ -6,13 +8,15 @@ import (
 	"testing"
 
 	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
 	sdk "github.com/orka-agents/orka-workspace/sdk"
 	corev1 "k8s.io/api/core/v1"
-	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
-func bindingWorkspace(t *testing.T, c client.Client, key sdk.AllocationKey) *api.ExecutionWorkspace {
+// Workspace reads one exact workspace.
+func Workspace(t *testing.T, c client.Client, key sdk.AllocationKey) *api.ExecutionWorkspace {
 	t.Helper()
 	current := &api.ExecutionWorkspace{}
 	if err := c.Get(t.Context(), client.ObjectKey{Namespace: key.Namespace, Name: key.Name}, current); err != nil {
@@ -23,9 +27,10 @@ func bindingWorkspace(t *testing.T, c client.Client, key sdk.AllocationKey) *api
 
 // The referenced workspace has valid admission of its own; validating only
 // inside EnsureAllocation would therefore launch it for the wrong reconciler.
-func TestReconcileRejectsAnotherWorkspaceWorkload(t *testing.T) {
-	c, request := fixture(t, false)
-	otherBefore := bindingWorkspace(t, c, request.Key)
+func reconcileRejectsAnotherWorkspaceWorkload[R any, P kit.RecordPointer[R]](t *testing.T, newFixture New[R, P]) {
+	f := newFixture(t)
+	c, request := f.Client, f.Request
+	otherBefore := Workspace(t, c, request.Key)
 	current := otherBefore.DeepCopy()
 	current.Name = "wrong-request-owner"
 	current.UID = "wrong-request-owner-uid"
@@ -43,8 +48,8 @@ func TestReconcileRejectsAnotherWorkspaceWorkload(t *testing.T) {
 	if err := c.Status().Update(t.Context(), current); err != nil {
 		t.Fatal(err)
 	}
-	r := &ExecutionWorkspaceReconciler{Client: c}
-	if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(current)}); !errors.Is(err, sdk.ErrStaleIdentity) {
+	r := f.Reconciler(c)
+	if _, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(current)}); !errors.Is(err, sdk.ErrStaleIdentity) {
 		t.Fatalf("foreign request accepted: %v", err)
 	}
 	if err := c.Get(t.Context(), client.ObjectKeyFromObject(current), current); err != nil {
@@ -60,7 +65,7 @@ func TestReconcileRejectsAnotherWorkspaceWorkload(t *testing.T) {
 	if err := c.Status().Update(t.Context(), current); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(current)}); !errors.Is(err, sdk.ErrStaleIdentity) {
+	if _, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(current)}); !errors.Is(err, sdk.ErrStaleIdentity) {
 		t.Fatalf("foreign status claim accepted: %v", err)
 	}
 	if err := c.Get(t.Context(), client.ObjectKeyFromObject(current), current); err != nil {
@@ -69,7 +74,7 @@ func TestReconcileRejectsAnotherWorkspaceWorkload(t *testing.T) {
 	if current.Status.Allocation != nil || current.Status.ExternalID != "" {
 		t.Fatal("foreign allocation claim survived rejection")
 	}
-	if !reflect.DeepEqual(otherBefore, bindingWorkspace(t, c, request.Key)) {
+	if !reflect.DeepEqual(otherBefore, Workspace(t, c, request.Key)) {
 		t.Fatal("referenced workspace was mutated")
 	}
 	var journals corev1.ConfigMapList
@@ -79,19 +84,15 @@ func TestReconcileRejectsAnotherWorkspaceWorkload(t *testing.T) {
 	if len(journals.Items) != 0 {
 		t.Fatal("foreign request wrote an allocation journal")
 	}
-	var pods corev1.PodList
-	if err := c.List(t.Context(), &pods); err != nil {
-		t.Fatal(err)
-	}
-	if len(pods.Items) != 0 {
-		t.Fatal("foreign request created a Pod")
-	}
+	f.AssertNoEffects(t)
 }
 
-func TestReconcileInvalidWorkloadPreservesExactOwnedCleanup(t *testing.T) {
-	c, request := fixture(t, false)
-	allocated := ready(t, c, request)
-	current := bindingWorkspace(t, c, request.Key)
+func reconcileInvalidWorkloadPreservesExactOwnedCleanup[R any, P kit.RecordPointer[R]](t *testing.T, newFixture New[R, P]) {
+	f := newFixture(t)
+	c, request := f.Client, f.Request
+	f.WaitReady(t)
+	allocated := f.observe(t)
+	current := Workspace(t, c, request.Key)
 	other := current.DeepCopy()
 	other.Name = "foreign-request"
 	other.UID = "foreign-request-uid"
@@ -106,7 +107,7 @@ func TestReconcileInvalidWorkloadPreservesExactOwnedCleanup(t *testing.T) {
 	if err := c.Create(t.Context(), other); err != nil {
 		t.Fatal(err)
 	}
-	otherBefore := bindingWorkspace(t, c, foreign.Key)
+	otherBefore := Workspace(t, c, foreign.Key)
 	current.Spec.Workload = &foreign
 	current.Spec.Attachment = nil
 	current.Spec.DesiredState = api.ExecutionWorkspaceDesiredDeleted
@@ -122,15 +123,15 @@ func TestReconcileInvalidWorkloadPreservesExactOwnedCleanup(t *testing.T) {
 	if err := c.Status().Update(t.Context(), current); err != nil {
 		t.Fatal(err)
 	}
-	r := &ExecutionWorkspaceReconciler{Client: c}
-	if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(current)}); err != nil {
+	r := f.Reconciler(c)
+	if _, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(current)}); err != nil {
 		t.Fatal(err)
 	}
-	_, record, err := New(c).Read(t.Context(), request.Key)
-	if err != nil || record.Operation != "ensure" || record.Observation.State != sdk.AllocationReady {
+	_, record, err := f.Journals(c).Read(t.Context(), request.Key)
+	if err != nil || record.Common().Operation != "ensure" || record.Common().Observation.State != sdk.AllocationReady {
 		t.Fatalf("invalid retirement authorized cleanup: %v", err)
 	}
-	current = bindingWorkspace(t, c, request.Key)
+	current = Workspace(t, c, request.Key)
 	if current.Status.AttachedEpoch != 0 || current.Status.Allocation == nil || current.Status.Allocation.Key != request.Key || current.Status.Allocation.Startup != nil || sdk.ConditionIsTrue(current.Status.Conditions, string(api.ConditionWorkspaceDataPlaneReady)) {
 		t.Fatal("invalid intent retained attachment or startup readiness")
 	}
@@ -139,13 +140,11 @@ func TestReconcileInvalidWorkloadPreservesExactOwnedCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 12 {
-		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(current)}); err != nil {
+		if _, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(current)}); err != nil {
 			t.Fatal(err)
 		}
-		if err := nativeTick(t.Context(), c); err != nil {
-			t.Fatal(err)
-		}
-		current = bindingWorkspace(t, c, request.Key)
+		f.Tick()
+		current = Workspace(t, c, request.Key)
 		if current.Status.State == api.ExecutionWorkspaceStateDeleted {
 			break
 		}
@@ -153,28 +152,29 @@ func TestReconcileInvalidWorkloadPreservesExactOwnedCleanup(t *testing.T) {
 	if current.Status.State != api.ExecutionWorkspaceStateDeleted || current.Status.AttachedEpoch != 0 || current.Status.Allocation == nil || current.Status.Allocation.Key != request.Key || current.Status.Allocation.State != sdk.AllocationDeleted || current.Status.Allocation.Startup != nil {
 		t.Fatalf("invalid launch intent stranded owned cleanup: %#v", current.Status.Allocation)
 	}
-	if !reflect.DeepEqual(otherBefore, bindingWorkspace(t, c, foreign.Key)) {
+	if !reflect.DeepEqual(otherBefore, Workspace(t, c, foreign.Key)) {
 		t.Fatal("cleanup mutated the foreign workspace")
 	}
-	if _, _, err := New(c).Read(t.Context(), foreign.Key); !errors.Is(err, sdk.ErrNotFound) {
+	if _, _, err := f.Journals(c).Read(t.Context(), foreign.Key); !errors.Is(err, sdk.ErrNotFound) {
 		t.Fatalf("cleanup touched foreign journal: %v", err)
 	}
 }
 
-func TestReconcileDoesNotAcknowledgeMismatchedAttachmentEpoch(t *testing.T) {
-	c, request := fixture(t, false)
-	current := bindingWorkspace(t, c, request.Key)
+func reconcileDoesNotAcknowledgeMismatchedAttachmentEpoch[R any, P kit.RecordPointer[R]](t *testing.T, newFixture New[R, P]) {
+	f := newFixture(t)
+	c, request := f.Client, f.Request
+	current := Workspace(t, c, request.Key)
 	current.Spec.Workload = nil
 	current.Spec.Attachment = &api.ExecutionWorkspaceAttachment{Epoch: 5}
 	current.Spec.AttachmentEpoch = 6
 	if err := c.Update(t.Context(), current); err != nil {
 		t.Fatal(err)
 	}
-	r := &ExecutionWorkspaceReconciler{Client: c}
-	if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(current)}); err != nil {
+	r := f.Reconciler(c)
+	if _, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(current)}); err != nil {
 		t.Fatal(err)
 	}
-	current = bindingWorkspace(t, c, request.Key)
+	current = Workspace(t, c, request.Key)
 	if current.Status.AttachedEpoch != 0 || current.Status.State == api.ExecutionWorkspaceStateAttached || sdk.ConditionIsTrue(current.Status.Conditions, string(api.ConditionWorkspaceAttached)) {
 		t.Fatal("mismatched epoch was acknowledged")
 	}
@@ -182,10 +182,10 @@ func TestReconcileDoesNotAcknowledgeMismatchedAttachmentEpoch(t *testing.T) {
 	if err := c.Update(t.Context(), current); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(current)}); err != nil {
+	if _, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(current)}); err != nil {
 		t.Fatal(err)
 	}
-	current = bindingWorkspace(t, c, request.Key)
+	current = Workspace(t, c, request.Key)
 	if current.Status.State != api.ExecutionWorkspaceStateDeleted || current.Status.AttachedEpoch != 0 {
 		t.Fatal("mismatched attachment prevented no-allocation deletion")
 	}
