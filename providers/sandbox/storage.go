@@ -1,20 +1,20 @@
 package sandbox
 
 import (
+	"cmp"
 	"context"
 	"fmt"
-	"reflect"
 	"slices"
 
-	workspacev1alpha1 "github.com/orka-agents/orka-workspace/api/v1alpha1"
+	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
 	profilev1alpha1 "github.com/orka-agents/orka-workspace/providers/sandbox/api/v1alpha1"
-	workspaceprovider "github.com/orka-agents/orka-workspace/sdk"
+	sdk "github.com/orka-agents/orka-workspace/sdk"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
 )
@@ -22,102 +22,72 @@ import (
 const durableVolumeName = "orka-workspace"
 const durableMountPath = "/durable/orka-workspace"
 
-func validateDeletionPolicy(policy workspacev1alpha1.ExecutionWorkspaceDeletionPolicy) error {
-	if policy.PersistentVolumes != workspacev1alpha1.WorkspaceDeletionActionDelete || policy.Checkpoints != workspacev1alpha1.WorkspaceDeletionActionDelete || policy.ProviderResources != workspacev1alpha1.WorkspaceDeletionActionDelete {
+func validateDeletionPolicy(policy api.ExecutionWorkspaceDeletionPolicy) error {
+	if !kit.AllDelete(policy) {
 		return fmt.Errorf("Sandbox supports only all-Delete dispositions")
 	}
 	return nil
 }
 
-func (d *Lifecycle) validateWorkspaceLifecycle(ctx context.Context, record *journalRecord, suspend bool) error {
-	workspace := &workspacev1alpha1.ExecutionWorkspace{}
-	key := record.Request.Key
-	if err := d.client.Get(ctx, types.NamespacedName{Namespace: key.Namespace, Name: key.Name}, workspace); err != nil {
-		return err
+// verifySuspendable resolves the frozen retention limit, then requires the
+// workspace to still permit data-only suspension.
+func (d *Lifecycle) verifySuspendable(ctx context.Context, record *journalRecord) error {
+	// Older journals omitted retention. Re-resolve only their pinned immutable
+	// profile; already reserved journals remain frozen.
+	if !record.RetentionResolved {
+		profile, err := d.profile(ctx, record)
+		if err != nil {
+			return err
+		}
+		freezeRetention(record, profile)
 	}
-	if workspace.UID != key.WorkspaceUID || workspace.Spec.ProviderBinding.UID != key.ProviderUID || workspace.Spec.ClassBinding != record.Request.Runtime.ClassBinding {
-		return workspaceprovider.ErrStaleIdentity
-	}
-	lifecycle := workspace.Spec.Lifecycle
-	if err := validateDeletionPolicy(lifecycle.DeletionPolicy); err != nil {
-		return err
-	}
-	if !suspend {
-		return nil
-	}
-	if workspace.Spec.Mode != workspacev1alpha1.ExecutionWorkspaceModeInteractive || workspace.Spec.SessionRef == nil || workspace.Spec.SessionRef.Name == "" || workspace.Spec.SessionRef.UID == "" || !slices.Contains(lifecycle.AllowedOnDetach, workspacev1alpha1.WorkspaceOnDetachSuspend) {
-		return fmt.Errorf("Sandbox suspension requires interactive session reuse and allowed Suspend")
-	}
-	if lifecycle.IdleTimeout != nil && lifecycle.IdleTimeout.Duration <= 0 || lifecycle.MaxLifetime != nil && lifecycle.MaxLifetime.Duration <= 0 {
-		return fmt.Errorf("Sandbox suspension expiry must be positive")
-	}
-	if lifecycle.IdleTimeout == nil && lifecycle.MaxLifetime == nil {
-		return fmt.Errorf("Sandbox suspension requires a positive retention expiry")
-	}
-	if lifecycle.IdleTimeout != nil && lifecycle.MaxLifetime != nil && lifecycle.MaxLifetime.Duration < lifecycle.IdleTimeout.Duration {
-		return fmt.Errorf("Sandbox maxLifetime must be at least idleTimeout")
-	}
-	if record.MaxSuspended != nil && lifecycle.MaxLifetime == nil {
-		return fmt.Errorf("suspended count cap requires a positive maxLifetime")
-	}
-	return nil
+	return d.validateWorkspaceLifecycle(ctx, record, true)
 }
 
+func (d *Lifecycle) validateWorkspaceLifecycle(ctx context.Context, record *journalRecord, suspend bool) error {
+	workspace, err := kit.Workspace(ctx, d.Client, record.Request.Key)
+	if err != nil {
+		return err
+	}
+	if workspace.Spec.ClassBinding != record.Request.Runtime.ClassBinding {
+		return sdk.ErrStaleIdentity
+	}
+	lifecycle, session := workspace.Spec.Lifecycle, workspace.Spec.SessionRef
+	if err := validateDeletionPolicy(lifecycle.DeletionPolicy); err != nil || !suspend {
+		return err
+	}
+	idle, life := lifecycle.IdleTimeout, lifecycle.MaxLifetime
+	switch {
+	case workspace.Spec.Mode != api.ExecutionWorkspaceModeInteractive || session == nil || session.Name == "" || session.UID == "" || !slices.Contains(lifecycle.AllowedOnDetach, api.WorkspaceOnDetachSuspend):
+		return fmt.Errorf("Sandbox suspension requires interactive session reuse and allowed Suspend")
+	case idle == nil && life == nil || idle != nil && idle.Duration <= 0 || life != nil && life.Duration <= 0:
+		return fmt.Errorf("Sandbox suspension requires a positive retention expiry")
+	case idle != nil && life != nil && life.Duration < idle.Duration:
+		return fmt.Errorf("Sandbox maxLifetime must be at least idleTimeout")
+	case record.MaxSuspended != nil && life == nil:
+		return fmt.Errorf("suspended count cap requires a positive maxLifetime")
+	default:
+		return nil
+	}
+}
+
+// profile reads the exact frozen profile, nil when the class names none.
 func (d *Lifecycle) profile(ctx context.Context, record *journalRecord) (*profilev1alpha1.SandboxWorkspaceProfile, error) {
-	ref := record.Request.ParametersRef
-	if ref == nil {
+	if record.Request.ParametersRef == nil {
 		return nil, nil
 	}
-	if ref.Group != profilev1alpha1.GroupVersion.Group || ref.Kind != "SandboxWorkspaceProfile" {
-		return nil, fmt.Errorf("Sandbox requires SandboxWorkspaceProfile parameters")
-	}
-	raw := &unstructured.Unstructured{}
-	raw.SetGroupVersionKind(profilev1alpha1.GroupVersion.WithKind("SandboxWorkspaceProfile"))
-	if err := d.client.Get(ctx, types.NamespacedName{Namespace: record.Request.Key.Namespace, Name: ref.Name}, raw); err != nil {
-		return nil, err
-	}
 	profile := &profilev1alpha1.SandboxWorkspaceProfile{}
-	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(raw.Object, profile); err != nil {
+	if err := kit.Parameters(ctx, d.Client, record.Request, profilev1alpha1.GroupVersion.WithKind("SandboxWorkspaceProfile"), profile); err != nil {
 		return nil, err
 	}
-	binding := record.Request.ParametersBinding
-	if profile.UID != binding.UID || profile.Generation != binding.Generation || profile.DeletionTimestamp != nil {
-		return nil, workspaceprovider.ErrStaleIdentity
-	}
-	hash, err := workspaceprovider.ParametersProfileHash(raw)
-	if err != nil {
-		return nil, err
-	}
-	if hash != binding.ProfileHash {
-		return nil, fmt.Errorf("Sandbox profile hash changed: %w", workspaceprovider.ErrStaleIdentity)
-	}
-	if err := profile.Validate(); err != nil {
-		return nil, err
-	}
-	return profile, nil
+	return profile, profile.Validate()
 }
 
 func freezeRetention(record *journalRecord, profile *profilev1alpha1.SandboxWorkspaceProfile) {
-	record.RetentionResolved = true
-	record.MaxSuspended = nil
+	record.RetentionResolved, record.MaxSuspended = true, nil
 	if profile != nil && profile.Spec.Retention != nil && profile.Spec.Retention.MaxSuspendedWorkspaces != nil {
-		limit := *profile.Spec.Retention.MaxSuspendedWorkspaces
-		record.MaxSuspended = &limit
+		record.MaxSuspended = new(*profile.Spec.Retention.MaxSuspendedWorkspaces)
 	}
-}
-
-// Older journals omitted retention. Re-resolve only their pinned immutable
-// profile before the first suspension; already reserved journals remain frozen.
-func (d *Lifecycle) resolveRetention(ctx context.Context, record *journalRecord) error {
-	if record.RetentionResolved {
-		return nil
-	}
-	profile, err := d.profile(ctx, record)
-	if err != nil {
-		return err
-	}
-	freezeRetention(record, profile)
-	return nil
 }
 
 func (d *Lifecycle) resolveProfile(ctx context.Context, record *journalRecord) error {
@@ -126,10 +96,7 @@ func (d *Lifecycle) resolveProfile(ctx context.Context, record *journalRecord) e
 		return err
 	}
 	freezeRetention(record, profile)
-	if profile == nil {
-		return nil
-	}
-	if profile.Spec.Suspend == nil {
+	if profile == nil || profile.Spec.Suspend == nil {
 		return nil
 	}
 	if err := d.validateWorkspaceLifecycle(ctx, record, true); err != nil {
@@ -142,137 +109,134 @@ func (d *Lifecycle) resolveProfile(ctx context.Context, record *journalRecord) e
 	if err := validateDurableRuntime(record); err != nil {
 		return err
 	}
-	class := &storagev1.StorageClass{}
-	if volume.StorageClassName == "" {
-		var classes storagev1.StorageClassList
-		if err := d.client.List(ctx, &classes); err != nil {
-			return err
-		}
-		for i := range classes.Items {
-			candidate := &classes.Items[i]
-			if candidate.Annotations["storageclass.kubernetes.io/is-default-class"] != "true" && candidate.Annotations["storageclass.beta.kubernetes.io/is-default-class"] != "true" {
-				continue
-			}
-			if class.Name != "" {
-				return fmt.Errorf("multiple default StorageClasses are ambiguous")
-			}
-			class = candidate
-		}
-		if class.Name == "" {
-			return fmt.Errorf("no default StorageClass is available")
-		}
-		volume.StorageClassName = class.Name
-	} else if err := d.client.Get(ctx, types.NamespacedName{Name: volume.StorageClassName}, class); err != nil {
+	class, err := d.storageClass(ctx, volume.StorageClassName)
+	if err != nil {
 		return err
 	}
-	if class.UID == "" || class.DeletionTimestamp != nil || class.Provisioner == "" || class.Provisioner == "kubernetes.io/no-provisioner" || (class.ReclaimPolicy != nil && *class.ReclaimPolicy != corev1.PersistentVolumeReclaimDelete) {
+	if class.UID == "" || class.Provisioner == "" || class.Provisioner == "kubernetes.io/no-provisioner" || !reclaims(class) {
 		return fmt.Errorf("durable StorageClass must dynamically provision with Delete reclaim policy")
 	}
-	record.Volume = &volume
-	record.StorageClassUID = class.UID
+	volume.StorageClassName = class.Name
+	record.Volume, record.StorageClassUID = &volume, class.UID
 	return nil
+}
+
+// storageClass reads a named class, or the only default one.
+func (d *Lifecycle) storageClass(ctx context.Context, name string) (*storagev1.StorageClass, error) {
+	class := &storagev1.StorageClass{}
+	if name != "" {
+		return class, d.Client.Get(ctx, types.NamespacedName{Name: name}, class)
+	}
+	classes := &storagev1.StorageClassList{}
+	if err := d.Client.List(ctx, classes); err != nil {
+		return nil, err
+	}
+	defaults := slices.DeleteFunc(classes.Items, func(class storagev1.StorageClass) bool {
+		return class.Annotations["storageclass.kubernetes.io/is-default-class"] != "true" && class.Annotations["storageclass.beta.kubernetes.io/is-default-class"] != "true"
+	})
+	if len(defaults) != 1 {
+		return nil, fmt.Errorf("durable storage requires exactly one default StorageClass; found %d", len(defaults))
+	}
+	return &defaults[0], nil
+}
+
+func reclaims(class *storagev1.StorageClass) bool {
+	return class.DeletionTimestamp == nil && *cmp.Or(class.ReclaimPolicy, new(corev1.PersistentVolumeReclaimDelete)) == corev1.PersistentVolumeReclaimDelete
 }
 
 func (d *Lifecycle) verifyStorageClass(ctx context.Context, record *journalRecord) error {
-	class := &storagev1.StorageClass{}
-	if err := d.client.Get(ctx, types.NamespacedName{Name: record.Volume.StorageClassName}, class); err != nil {
+	class, err := d.storageClass(ctx, record.Volume.StorageClassName)
+	if err != nil {
 		return err
 	}
-	if class.UID != record.StorageClassUID || class.DeletionTimestamp != nil || (class.ReclaimPolicy != nil && *class.ReclaimPolicy != corev1.PersistentVolumeReclaimDelete) {
-		return fmt.Errorf("pinned StorageClass changed: %w", workspaceprovider.ErrStaleIdentity)
+	if class.UID != record.StorageClassUID || !reclaims(class) {
+		return fmt.Errorf("pinned StorageClass changed: %w", sdk.ErrStaleIdentity)
 	}
 	return nil
 }
 
-func volumeTemplate(record *journalRecord) (sandboxv1beta1.PersistentVolumeClaimTemplate, error) {
-	volume := record.Volume
-	capacity, err := resource.ParseQuantity(volume.Capacity)
-	if err != nil || capacity.Sign() <= 0 {
-		return sandboxv1beta1.PersistentVolumeClaimTemplate{}, fmt.Errorf("durable workspace capacity %q must be a positive storage quantity", volume.Capacity)
-	}
+// volumeTemplate renders a volume that ResolveVolume already normalized, so
+// its capacity always parses.
+func volumeTemplate(volume *profilev1alpha1.SandboxDurableVolume) sandboxv1beta1.PersistentVolumeClaimTemplate {
 	modes := make([]corev1.PersistentVolumeAccessMode, len(volume.AccessModes))
 	for i, mode := range volume.AccessModes {
 		modes[i] = corev1.PersistentVolumeAccessMode(mode)
 	}
-	result := sandboxv1beta1.PersistentVolumeClaimTemplate{Spec: corev1.PersistentVolumeClaimSpec{StorageClassName: &volume.StorageClassName, AccessModes: modes, Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: capacity}}}}
+	result := sandboxv1beta1.PersistentVolumeClaimTemplate{Spec: corev1.PersistentVolumeClaimSpec{
+		StorageClassName: &volume.StorageClassName, AccessModes: modes,
+		Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse(volume.Capacity)}},
+	}}
 	result.Name = durableVolumeName
-	return result, nil
+	return result
 }
 
+// verifyStorage proves the Sandbox's durable claim and volume, nil without one.
 func (d *Lifecycle) verifyStorage(ctx context.Context, record *journalRecord, sb *sandboxv1beta1.Sandbox) (*storageIdentity, error) {
 	if record.Volume == nil {
 		return nil, nil
 	}
-	pvc := &corev1.PersistentVolumeClaim{}
-	if err := d.client.Get(ctx, types.NamespacedName{Namespace: record.Namespace, Name: durableVolumeName + "-" + sb.Name}, pvc); err != nil {
+	claim := &corev1.PersistentVolumeClaim{}
+	if err := d.Client.Get(ctx, record.key(record.claimName()), claim); err != nil {
 		return nil, err
 	}
-	if pvc.UID == "" || !metav1.IsControlledBy(pvc, sb) || pvc.DeletionTimestamp != nil {
-		return nil, fmt.Errorf("durable PVC ownership or lifetime changed: %w", workspaceprovider.ErrStaleIdentity)
+	if claim.UID == "" || !metav1.IsControlledBy(claim, sb) || claim.DeletionTimestamp != nil {
+		return nil, fmt.Errorf("durable PVC ownership or lifetime changed: %w", sdk.ErrStaleIdentity)
 	}
-	template, err := volumeTemplate(record)
-	if err != nil {
-		return nil, err
-	}
-	expected := template.Spec
-	actual := *pvc.Spec.DeepCopy()
+	expected, actual := volumeTemplate(record.Volume).Spec, *claim.Spec.DeepCopy()
 	actual.VolumeName = ""
 	if actual.VolumeMode != nil && *actual.VolumeMode == corev1.PersistentVolumeFilesystem {
 		actual.VolumeMode = nil
 	}
 	slices.Sort(actual.AccessModes)
 	slices.Sort(expected.AccessModes)
-	if !reflect.DeepEqual(actual, expected) {
+	if !apiequality.Semantic.DeepEqual(actual, expected) {
 		return nil, fmt.Errorf("durable PVC spec differs from its frozen volume template")
 	}
-	if pvc.Spec.VolumeName == "" {
+	if claim.Spec.VolumeName == "" {
 		return nil, fmt.Errorf("durable PVC is not bound")
 	}
-	pv := &corev1.PersistentVolume{}
-	if err := d.client.Get(ctx, types.NamespacedName{Name: pvc.Spec.VolumeName}, pv); err != nil {
+	volume := &corev1.PersistentVolume{}
+	if err := d.Client.Get(ctx, types.NamespacedName{Name: claim.Spec.VolumeName}, volume); err != nil {
 		return nil, err
 	}
-	if pv.UID == "" || pv.DeletionTimestamp != nil || pv.Spec.ClaimRef == nil || pv.Spec.ClaimRef.UID != pvc.UID || pv.Spec.ClaimRef.Name != pvc.Name || pv.Spec.ClaimRef.Namespace != pvc.Namespace || pv.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimDelete || pv.Annotations["pv.kubernetes.io/provisioned-by"] == "" || pv.Spec.StorageClassName != record.Volume.StorageClassName {
+	ref := volume.Spec.ClaimRef
+	if volume.UID == "" || volume.DeletionTimestamp != nil || ref == nil || ref.UID != claim.UID || ref.Name != claim.Name || ref.Namespace != claim.Namespace ||
+		volume.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimDelete || volume.Annotations["pv.kubernetes.io/provisioned-by"] == "" || volume.Spec.StorageClassName != record.Volume.StorageClassName {
 		return nil, fmt.Errorf("durable PV does not prove dynamically provisioned all-Delete ownership")
 	}
-	identity := &storageIdentity{ClaimName: pvc.Name, ClaimUID: pvc.UID, VolumeName: pv.Name, VolumeUID: pv.UID}
-	if record.Storage != nil && *record.Storage != *identity {
-		return nil, fmt.Errorf("retained PVC or PV identity changed: %w", workspaceprovider.ErrStaleIdentity)
-	}
+	identity := &storageIdentity{ClaimName: claim.Name, ClaimUID: claim.UID, VolumeName: volume.Name, VolumeUID: volume.UID}
 	if record.Storage == nil {
-		if err := d.verifyStorageClass(ctx, record); err != nil {
-			return nil, err
-		}
+		return identity, d.verifyStorageClass(ctx, record)
+	}
+	if *record.Storage != *identity {
+		return nil, fmt.Errorf("retained PVC or PV identity changed: %w", sdk.ErrStaleIdentity)
 	}
 	return identity, nil
 }
 
 func validateDurableRuntime(record *journalRecord) error {
 	container := record.Request.Runtime.Template.Spec.Containers[0]
-	foundMount, foundEnv := false, false
+	mounted, configured := false, false
 	for _, mount := range container.VolumeMounts {
-		if mount.Name == durableVolumeName {
-			if mount.MountPath != durableMountPath || mount.ReadOnly || mount.SubPath != "" || mount.SubPathExpr != "" {
-				return fmt.Errorf("durable workspace mount differs from the supported layout")
-			}
-			foundMount = true
+		if mount.Name != durableVolumeName {
+			continue
 		}
+		if mount.MountPath != durableMountPath || mount.ReadOnly || mount.SubPath != "" || mount.SubPathExpr != "" {
+			return fmt.Errorf("durable workspace mount differs from the supported layout")
+		}
+		mounted = true
 	}
 	for _, env := range container.Env {
-		if env.Name == "ORKA_ACP_DURABLE_WORKSPACE_DIR" {
-			if env.Value != durableMountPath || env.ValueFrom != nil {
-				return fmt.Errorf("durable workspace environment differs from the supported layout")
-			}
-			foundEnv = true
+		if env.Name != "ORKA_ACP_DURABLE_WORKSPACE_DIR" {
+			continue
 		}
-	}
-	for _, v := range record.Request.Runtime.Template.Spec.Volumes {
-		if v.Name == durableVolumeName {
-			return fmt.Errorf("durable workspace PVC is injected by the SandboxClaim")
+		if env.Value != durableMountPath || env.ValueFrom != nil {
+			return fmt.Errorf("durable workspace environment differs from the supported layout")
 		}
+		configured = true
 	}
-	if !foundMount || !foundEnv {
+	if !mounted || !configured {
 		return fmt.Errorf("suspend-capable runtime is missing the admitted durable mount or environment")
 	}
-	return nil
+	return validateRuntimeVolumes(record.Request.Runtime)
 }

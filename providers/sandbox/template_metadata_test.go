@@ -103,7 +103,7 @@ func TestLegacySandboxUnsupportedMetadataWithdrawsStartupButAllowsExactCleanup(t
 	c, request := fixture(t, false)
 	ready(t, c, request)
 	d := New(c)
-	cm, record, err := d.read(t.Context(), request.Key)
+	cm, record, err := d.Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +119,7 @@ func TestLegacySandboxUnsupportedMetadataWithdrawsStartupButAllowsExactCleanup(t
 	if err := admit(t, c)(t.Context(), record.Request); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.save(t.Context(), cm, record); err != nil {
+	if err := d.Save(t.Context(), cm, record); err != nil {
 		t.Fatal(err)
 	}
 	before := cm.DeepCopy()

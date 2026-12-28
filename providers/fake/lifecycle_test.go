@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
+
 	workspacev1alpha1 "github.com/orka-agents/orka-workspace/api/v1alpha1"
 	"github.com/orka-agents/orka-workspace/conformance"
 	fakev1alpha1 "github.com/orka-agents/orka-workspace/providers/fake/api/v1alpha1"
@@ -182,7 +184,7 @@ func TestJournalBoundAndRuntimeRejection(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			c, request := fixture(t)
 			if kind == "oversize" {
-				request.Args = []string{strings.Repeat("x", MaxJournalBytes)}
+				request.Args = []string{strings.Repeat("x", kit.MaxJournalBytes)}
 			} else {
 				request.Runtime = &workspaceprovider.RuntimeWorkload{}
 			}
@@ -218,7 +220,7 @@ func TestDeletedTombstoneRetainsOwnerAndPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	cm := &corev1.ConfigMap{}
-	if err := c.Get(t.Context(), journalKey(request.Key), cm); err != nil {
+	if err := c.Get(t.Context(), format.Key(request.Key), cm); err != nil {
 		t.Fatal(err)
 	}
 	if len(cm.OwnerReferences) != 1 || cm.OwnerReferences[0].UID != request.Key.WorkspaceUID {
@@ -265,7 +267,7 @@ type intentWriteDelay struct {
 
 func (c *intentWriteDelay) Update(ctx context.Context, object client.Object, options ...client.UpdateOption) error {
 	err := c.Client.Update(ctx, object, options...)
-	if cm, ok := object.(*corev1.ConfigMap); ok && err == nil && strings.Contains(cm.Data[journalDataKey], `"operation":"suspend"`) && c.expire != nil {
+	if cm, ok := object.(*corev1.ConfigMap); ok && err == nil && strings.Contains(cm.Data[kit.JournalDataKey], `"operation":"suspend"`) && c.expire != nil {
 		c.expire()
 		c.expire = nil
 	}

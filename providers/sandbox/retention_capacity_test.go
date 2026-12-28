@@ -74,7 +74,7 @@ func anotherSandboxRequest(t *testing.T, c client.Client, request workspaceprovi
 
 func requireSandboxRunning(t *testing.T, c client.Client, request workspaceprovider.WorkloadRequest) {
 	t.Helper()
-	_, record, err := New(c).read(t.Context(), request.Key)
+	_, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +124,7 @@ func TestSandboxResumeReleasesCapacityWithoutDeletingStorage(t *testing.T) {
 	request = cappedSandboxRequest(t, c, request, 1)
 	first := ready(t, c, request)
 	retired := suspended(t, c, request, first)
-	_, before, _ := New(c).read(t.Context(), request.Key)
+	_, before, _ := New(c).Read(t.Context(), request.Key)
 	other := anotherSandboxRequest(t, c, request, "other", "")
 	second := ready(t, c, other)
 	if _, err := New(c).SuspendInstance(t.Context(), other.Key, second.Identity, nil); err == nil {
@@ -135,7 +135,7 @@ func TestSandboxResumeReleasesCapacityWithoutDeletingStorage(t *testing.T) {
 		t.Fatal(err)
 	}
 	resumed := ready(t, c, next)
-	_, after, _ := New(c).read(t.Context(), next.Key)
+	_, after, _ := New(c).Read(t.Context(), next.Key)
 	if resumed.Identity.InstanceID == first.Identity.InstanceID || *after.Storage != *before.Storage {
 		t.Fatal("resume did not preserve storage with a new runtime instance")
 	}
@@ -173,12 +173,12 @@ func TestSandboxRetentionFreezesProfileAndBackfillsRunningLegacyJournal(t *testi
 			other := anotherSandboxRequest(t, c, request, "other", "")
 			second := ready(t, c, other)
 			if legacy {
-				cm, record, err := New(c).read(t.Context(), request.Key)
+				cm, record, err := New(c).Read(t.Context(), request.Key)
 				if err != nil {
 					t.Fatal(err)
 				}
 				record.RetentionResolved, record.MaxSuspended = false, nil
-				if err := New(c).save(t.Context(), cm, record); err != nil {
+				if err := New(c).Save(t.Context(), cm, record); err != nil {
 					t.Fatal(err)
 				}
 			} else {
@@ -306,7 +306,7 @@ func TestSandboxDelayedResumeReleasePreservesNewSuspension(t *testing.T) {
 	second := ready(t, c, other)
 	race := &retentionReleaseRace{Client: c}
 	race.duringRelease = func() error {
-		_, current, err := New(c).read(t.Context(), next.Key)
+		_, current, err := New(c).Read(t.Context(), next.Key)
 		if err != nil {
 			return err
 		}
@@ -353,12 +353,12 @@ func TestSandboxDeletedSuspendRetryDoesNotResolveMissingLegacyProfile(t *testing
 	first := ready(t, c, request)
 	suspended(t, c, request, first)
 	deleteSandboxAllocation(t, c, request, first.Identity)
-	cm, record, err := New(c).read(t.Context(), request.Key)
+	cm, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
 	record.RetentionResolved, record.MaxSuspended = false, nil
-	if err := New(c).save(t.Context(), cm, record); err != nil {
+	if err := New(c).Save(t.Context(), cm, record); err != nil {
 		t.Fatal(err)
 	}
 	profile := &profilev1alpha1.SandboxWorkspaceProfile{ObjectMeta: metav1.ObjectMeta{Namespace: request.Key.Namespace, Name: request.ParametersRef.Name}}
@@ -378,7 +378,7 @@ func TestSandboxMissingAndLegacyOccupancyFailClosedUntilCleanup(t *testing.T) {
 			request = cappedSandboxRequest(t, c, request, 1)
 			first := ready(t, c, request)
 			retired := suspended(t, c, request, first)
-			cm, record, err := New(c).read(t.Context(), request.Key)
+			cm, record, err := New(c).Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -388,7 +388,7 @@ func TestSandboxMissingAndLegacyOccupancyFailClosedUntilCleanup(t *testing.T) {
 			}
 			if legacy {
 				record.RetentionResolved, record.MaxSuspended, record.RetentionReservation = false, nil, nil
-				if err := New(c).save(t.Context(), cm, record); err != nil {
+				if err := New(c).Save(t.Context(), cm, record); err != nil {
 					t.Fatal(err)
 				}
 				var ledger retentionLedger

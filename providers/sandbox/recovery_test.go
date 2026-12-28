@@ -72,7 +72,7 @@ func TestDefinitiveNativeCreateRejectionCanRetry(t *testing.T) {
 				if _, err := New(faulty).EnsureAllocation(t.Context(), request); err == nil || !faulty.rejected {
 					t.Fatalf("creation was not rejected: %v", err)
 				}
-				_, record, err := New(c).read(t.Context(), request.Key)
+				_, record, err := New(c).Read(t.Context(), request.Key)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -96,7 +96,7 @@ func TestAmbiguousNativeCreateCannotRecreateOrProveTermination(t *testing.T) {
 			if _, err := New(faulty).EnsureAllocation(t.Context(), request); err == nil {
 				t.Fatal("expected an unknown creation outcome")
 			}
-			_, record, err := New(c).read(t.Context(), request.Key)
+			_, record, err := New(c).Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -149,7 +149,7 @@ func completeSuspensionCondition(t *testing.T, c client.Client, record *journalR
 func TestStopExactPodAfterOwnershipMetadataLossWaitsForAbsence(t *testing.T) {
 	c, request := fixture(t, true)
 	first := ready(t, c, request)
-	_, record, err := New(c).read(t.Context(), request.Key)
+	_, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,7 +257,7 @@ func TestPendingSuspensionCanEscalateToDeleteWithoutRetainedClaim(t *testing.T) 
 func TestOwnerMetadataLossDoesNotAuthorizeAnotherOwnedPod(t *testing.T) {
 	c, request := fixture(t, false)
 	first := ready(t, c, request)
-	_, record, err := New(c).read(t.Context(), request.Key)
+	_, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}

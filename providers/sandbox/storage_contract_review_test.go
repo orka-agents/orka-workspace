@@ -102,14 +102,14 @@ func legacySandboxStorage(t *testing.T, source corev1.VolumeSource) (client.Clie
 	c, request := fixture(t, false)
 	first := ready(t, c, request)
 	request = sandboxVolumeRequest(t, c, request, source)
-	cm, record, err := New(c).read(t.Context(), request.Key)
+	cm, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
 	record.Request = request
 	record.Observation.Identity.RequestRevision = request.Revision
 	record.Observation.Startup.Identity = record.Observation.Identity
-	if err := New(c).save(t.Context(), cm, record); err != nil {
+	if err := New(c).Save(t.Context(), cm, record); err != nil {
 		t.Fatal(err)
 	}
 	template := &extv1beta1.SandboxTemplate{}
@@ -186,7 +186,7 @@ func TestLegacySandboxUnmanagedStorageCanDrainWithoutClaimingDataDeletion(t *tes
 			if blocked == nil || !strings.Contains(blocked.Error(), "unmanaged storage prevents data disposition") {
 				t.Fatalf("legacy cleanup failed without an actionable storage error: %v", blocked)
 			}
-			_, record, err := New(c).read(t.Context(), request.Key)
+			_, record, err := New(c).Read(t.Context(), request.Key)
 			if err != nil || record.Observation.State != sdk.AllocationStopped || record.Observation.Identity != identity || record.Observation.Disposition != nil || record.Observation.Startup != nil {
 				t.Fatalf("legacy stopped recovery evidence was lost: %v", err)
 			}
@@ -210,7 +210,7 @@ func TestLegacySandboxUnmanagedStorageCanDrainWithoutClaimingDataDeletion(t *tes
 
 func TestLegacySandboxUnsupportedStorageTerminalClaimsCannotReplay(t *testing.T) {
 	c, request, identity := legacySandboxStorage(t, corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "shared-data"}})
-	cm, record, err := New(c).read(t.Context(), request.Key)
+	cm, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +220,7 @@ func TestLegacySandboxUnsupportedStorageTerminalClaimsCannotReplay(t *testing.T)
 	record.Observation.State = sdk.AllocationDeleted
 	record.Observation.Startup = nil
 	record.Observation.Disposition = deletedDisposition(false)
-	if err := New(c).save(t.Context(), cm, record); err != nil {
+	if err := New(c).Save(t.Context(), cm, record); err != nil {
 		t.Fatal(err)
 	}
 	for _, operation := range []struct {
@@ -249,7 +249,7 @@ func TestSandboxTemplateBehaviorPolicyDriftWithdrawsStartup(t *testing.T) {
 			t.Run(map[bool]string{false: "ephemeral", true: "durable"}[persistent]+"/"+field, func(t *testing.T) {
 				c, request := fixture(t, persistent)
 				first := ready(t, c, request)
-				_, record, err := New(c).read(t.Context(), request.Key)
+				_, record, err := New(c).Read(t.Context(), request.Key)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -282,7 +282,7 @@ func TestSandboxTemplateBehaviorPolicyDriftWithdrawsStartup(t *testing.T) {
 					if err := c.Get(t.Context(), client.ObjectKey{Namespace: record.Namespace, Name: record.Sandbox.Name}, sb); err != nil || sb.UID != record.Sandbox.UID || sb.Spec.OperatingMode != sandboxv1beta1.SandboxOperatingModeRunning {
 						t.Fatalf("rejected suspension changed the exact Sandbox: %v", err)
 					}
-					_, after, err := New(c).read(t.Context(), request.Key)
+					_, after, err := New(c).Read(t.Context(), request.Key)
 					if err != nil || after.Operation != "ensure" || after.Observation.State != sdk.AllocationReady {
 						t.Fatalf("rejected suspension changed lifecycle intent: %v", err)
 					}

@@ -205,7 +205,7 @@ func TestRetirementWaitsForExactCoreAuthorization(t *testing.T) {
 	if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key}); err != nil {
 		t.Fatal(err)
 	}
-	_, record, err := New(c).read(t.Context(), request.Key)
+	_, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,7 +274,7 @@ func TestExplicitStopDuringReadyDoesNotRequireReadmission(t *testing.T) {
 	if _, err := (&ExecutionWorkspaceReconciler{Client: c}).Reconcile(t.Context(), ctrl.Request{NamespacedName: key}); err != nil {
 		t.Fatal(err)
 	}
-	_, record, err := New(c).read(t.Context(), request.Key)
+	_, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -300,7 +300,7 @@ func TestExplicitSuspendDuringReadyPreservesDataForRollover(t *testing.T) {
 	if _, err := (&ExecutionWorkspaceReconciler{Client: c}).Reconcile(t.Context(), ctrl.Request{NamespacedName: key}); err != nil {
 		t.Fatal(err)
 	}
-	_, record, err := New(c).read(t.Context(), request.Key)
+	_, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -338,7 +338,7 @@ func TestReadySuspendAuthorizationObservedAfterDeadlineStops(t *testing.T) {
 			break
 		}
 	}
-	_, record, err := New(c).read(t.Context(), request.Key)
+	_, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil || record.Operation != "stop" {
 		t.Fatalf("late authorization started a suspension: %v", err)
 	}
@@ -380,7 +380,7 @@ func testJournaledSuspensionIsNotIssuedAfterDeadline(t *testing.T, drift bool) {
 	if _, err := New(&lostSandboxSuspend{Client: c}).SuspendInstance(t.Context(), request.Key, first.Identity, &window); err == nil {
 		t.Fatal("lost Sandbox update succeeded")
 	}
-	_, record, err := New(c).read(t.Context(), request.Key)
+	_, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil || record.Operation != "suspend" || record.Pod == nil {
 		t.Fatalf("suspension intent was not journaled: %v", err)
 	}

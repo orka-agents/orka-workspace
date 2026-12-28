@@ -126,7 +126,7 @@ func TestReconcileInvalidWorkloadPreservesExactOwnedCleanup(t *testing.T) {
 	if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(current)}); err != nil {
 		t.Fatal(err)
 	}
-	_, record, err := New(c).read(t.Context(), request.Key)
+	_, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil || record.Operation != "ensure" || record.Observation.State != sdk.AllocationReady {
 		t.Fatalf("invalid retirement authorized cleanup: %v", err)
 	}
@@ -156,7 +156,7 @@ func TestReconcileInvalidWorkloadPreservesExactOwnedCleanup(t *testing.T) {
 	if !reflect.DeepEqual(otherBefore, bindingWorkspace(t, c, foreign.Key)) {
 		t.Fatal("cleanup mutated the foreign workspace")
 	}
-	if _, _, err := New(c).read(t.Context(), foreign.Key); !errors.Is(err, sdk.ErrNotFound) {
+	if _, _, err := New(c).Read(t.Context(), foreign.Key); !errors.Is(err, sdk.ErrNotFound) {
 		t.Fatalf("cleanup touched foreign journal: %v", err)
 	}
 }

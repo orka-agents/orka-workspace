@@ -32,7 +32,7 @@ func TestRuntimePodSurvivesWorkspaceForegroundDeletionUntilExactRetirement(t *te
 	}
 	originalPod := pod.DeepCopy()
 	workspace := workspaceFor(t, c, request.Key)
-	workspace.Finalizers = []string{coreWorkspaceFinalizer, metav1.FinalizerDeleteDependents}
+	workspace.Finalizers = []string{"workspace.orka.ai/finalizer", metav1.FinalizerDeleteDependents}
 	workspace.Spec.Lifecycle.DeletionPolicy = deletionPolicy()
 	if err := c.Update(t.Context(), workspace); err != nil {
 		t.Fatal(err)
@@ -47,7 +47,7 @@ func TestRuntimePodSurvivesWorkspaceForegroundDeletionUntilExactRetirement(t *te
 	// GC can DELETE the Workspace-owned journal, but its finalizer preserves
 	// the recovery record. The runtime has no owner for GC to follow.
 	cm := &corev1.ConfigMap{}
-	if err := c.Get(t.Context(), journalKey(request.Key), cm); err != nil {
+	if err := c.Get(t.Context(), format.Key(request.Key), cm); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Delete(t.Context(), cm); err != nil {
@@ -64,7 +64,7 @@ func TestRuntimePodSurvivesWorkspaceForegroundDeletionUntilExactRetirement(t *te
 	if err := c.Get(t.Context(), podKey, pod); err != nil || !reflect.DeepEqual(originalPod, pod) {
 		t.Fatalf("runtime changed before Core retirement: %v", err)
 	}
-	_, record, err := New(c).read(t.Context(), request.Key)
+	_, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil || record.Operation != "ensure" {
 		t.Fatalf("provider retired without Core authorization: %v", err)
 	}
@@ -105,7 +105,7 @@ func TestPriorWorkspaceOwnedPodFailsClosedWithoutMigration(t *testing.T) {
 			if (err != nil) != lostResponse {
 				t.Fatalf("unexpected create result: %v", err)
 			}
-			cm, record, err := New(c).read(t.Context(), request.Key)
+			cm, record, err := New(c).Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -130,7 +130,7 @@ func TestPriorWorkspaceOwnedPodFailsClosedWithoutMigration(t *testing.T) {
 			if err := c.Get(t.Context(), podKey, pod); err != nil || !reflect.DeepEqual(priorPod, pod) {
 				t.Fatalf("prior Pod was migrated: %v", err)
 			}
-			if err := c.Get(t.Context(), journalKey(request.Key), cm); err != nil || !reflect.DeepEqual(priorJournal, cm) {
+			if err := c.Get(t.Context(), format.Key(request.Key), cm); err != nil || !reflect.DeepEqual(priorJournal, cm) {
 				t.Fatalf("prior journal was migrated: %v", err)
 			}
 			identity := record.Observation.Identity

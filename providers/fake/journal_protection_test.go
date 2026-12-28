@@ -29,7 +29,7 @@ func journalProtectionMap(t *testing.T, f conditionContractFixture, name client.
 
 func reconcileJournalProtection(t *testing.T, f conditionContractFixture, name client.ObjectKey) (ctrl.Result, error) {
 	t.Helper()
-	return (&JournalProtectionReconciler{Client: f.client}).Reconcile(t.Context(), ctrl.Request{NamespacedName: name})
+	return (journals(f.client)).Reconcile(t.Context(), ctrl.Request{NamespacedName: name})
 }
 
 func TestJournalProtectionKeepsRecoveryFenceThroughCoreFinalization(t *testing.T) {
@@ -37,9 +37,9 @@ func TestJournalProtectionKeepsRecoveryFenceThroughCoreFinalization(t *testing.T
 	reconcileConditionContract(t, f)
 	workspace := conditionContractWorkspace(t, f)
 	identity := workspace.Status.Allocation.Identity
-	name := journalKey(f.request.Key)
+	name := format.Key(f.request.Key)
 	cm := journalProtectionMap(t, f, name)
-	if !slices.Contains(cm.Finalizers, journalProtectionFinalizer) || len(cm.OwnerReferences) != 1 ||
+	if !slices.Contains(cm.Finalizers, format.Finalizer()) || len(cm.OwnerReferences) != 1 ||
 		(cm.OwnerReferences[0].BlockOwnerDeletion != nil && *cm.OwnerReferences[0].BlockOwnerDeletion) {
 		t.Fatal("allocation did not durably protect a nonblocking exact-owner journal")
 	}
@@ -102,7 +102,7 @@ func TestJournalProtectionKeepsRecoveryFenceThroughCoreFinalization(t *testing.T
 		t.Fatal(err)
 	}
 	cm = journalProtectionMap(t, f, name)
-	if slices.Contains(cm.Finalizers, journalProtectionFinalizer) || !reflect.DeepEqual(cm.Finalizers, []string{"other.example/retain"}) {
+	if slices.Contains(cm.Finalizers, format.Finalizer()) || !reflect.DeepEqual(cm.Finalizers, []string{"other.example/retain"}) {
 		t.Fatal("terminal journal release changed foreign finalizers")
 	}
 	before = cm.DeepCopy()
@@ -118,7 +118,7 @@ func TestJournalProtectionKeepsRecoveryFenceThroughCoreFinalization(t *testing.T
 func TestJournalProtectionLegacyObserveIsReadOnlyBeforeBackfill(t *testing.T) {
 	f := newConditionContractFixture(t)
 	reconcileConditionContract(t, f)
-	name := journalKey(f.request.Key)
+	name := format.Key(f.request.Key)
 	cm := journalProtectionMap(t, f, name)
 	cm.Finalizers = []string{"other.example/retain"}
 	if err := f.client.Update(t.Context(), cm); err != nil {
@@ -136,7 +136,7 @@ func TestJournalProtectionLegacyObserveIsReadOnlyBeforeBackfill(t *testing.T) {
 		t.Fatal(err)
 	}
 	cm = journalProtectionMap(t, f, name)
-	if !slices.Contains(cm.Finalizers, journalProtectionFinalizer) || !slices.Contains(cm.Finalizers, "other.example/retain") || !reflect.DeepEqual(cm.Data, before.Data) {
+	if !slices.Contains(cm.Finalizers, format.Finalizer()) || !slices.Contains(cm.Finalizers, "other.example/retain") || !reflect.DeepEqual(cm.Data, before.Data) {
 		t.Fatal("legacy backfill changed identity data or foreign finalizers")
 	}
 	cm.Finalizers = []string{"other.example/retain"}
@@ -155,7 +155,7 @@ func TestJournalProtectionLegacyObserveIsReadOnlyBeforeBackfill(t *testing.T) {
 		}
 	}
 	cm = journalProtectionMap(t, f, name)
-	if !slices.Contains(cm.Finalizers, journalProtectionFinalizer) {
+	if !slices.Contains(cm.Finalizers, format.Finalizer()) {
 		t.Fatal("legacy Stop effected cleanup without durable journal protection")
 	}
 	cm.Finalizers = []string{"other.example/retain"}
@@ -216,16 +216,16 @@ func TestJournalProtectionOrdersHistoricalReleaseAndRetainsIncompleteOrphans(t *
 			if !stopped {
 				t.Fatal("exact incarnation never stopped")
 			}
-			cm, record, err := driver.read(t.Context(), f.request.Key)
+			cm, record, err := driver.Read(t.Context(), f.request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
 			// Seed the historical sibling through the same durable archive seam
 			// used by a sequence transition; GC behavior uses the public reconciler.
-			if err := driver.archive(t.Context(), cm, record); err != nil {
+			if err := driver.Archive(t.Context(), cm, record); err != nil {
 				t.Fatal(err)
 			}
-			history := historyKey(f.request.Key, f.request.Sequence)
+			history := format.HistoryKey(f.request.Key, f.request.Sequence)
 			if complete {
 				for range 25 {
 					observation, err := driver.DeleteAllocation(t.Context(), f.request.Key, identity, workspace.Spec.Lifecycle.DeletionPolicy)
@@ -238,7 +238,7 @@ func TestJournalProtectionOrdersHistoricalReleaseAndRetainsIncompleteOrphans(t *
 					}
 				}
 			}
-			for _, key := range []client.ObjectKey{journalKey(f.request.Key), history} {
+			for _, key := range []client.ObjectKey{format.Key(f.request.Key), history} {
 				object := journalProtectionMap(t, f, key)
 				object.Finalizers = append(object.Finalizers, "other.example/retain")
 				if complete && key == history {
@@ -262,22 +262,22 @@ func TestJournalProtectionOrdersHistoricalReleaseAndRetainsIncompleteOrphans(t *
 				t.Fatal(err)
 			}
 			if !complete {
-				for _, key := range []client.ObjectKey{journalKey(f.request.Key), history} {
-					if _, err := reconcileJournalProtection(t, f, key); err == nil || !slices.Contains(journalProtectionMap(t, f, key).Finalizers, journalProtectionFinalizer) {
+				for _, key := range []client.ObjectKey{format.Key(f.request.Key), history} {
+					if _, err := reconcileJournalProtection(t, f, key); err == nil || !slices.Contains(journalProtectionMap(t, f, key).Finalizers, format.Finalizer()) {
 						t.Fatal("unexpected owner loss discarded unresolved recovery evidence")
 					}
 				}
 				return
 			}
-			blocked := &JournalProtectionReconciler{Client: &journalReleaseUnavailableClient{Client: f.client, history: history}}
-			if _, err := blocked.Reconcile(t.Context(), ctrl.Request{NamespacedName: journalKey(f.request.Key)}); err == nil ||
-				!slices.Contains(journalProtectionMap(t, f, journalKey(f.request.Key)).Finalizers, journalProtectionFinalizer) {
+			blocked := journals(&journalReleaseUnavailableClient{Client: f.client, history: history})
+			if _, err := blocked.Reconcile(t.Context(), ctrl.Request{NamespacedName: format.Key(f.request.Key)}); err == nil ||
+				!slices.Contains(journalProtectionMap(t, f, format.Key(f.request.Key)).Finalizers, format.Finalizer()) {
 				t.Fatal("current cleanup proof released before a historical release succeeded")
 			}
-			if _, err := reconcileJournalProtection(t, f, journalKey(f.request.Key)); err != nil {
+			if _, err := reconcileJournalProtection(t, f, format.Key(f.request.Key)); err != nil {
 				t.Fatal(err)
 			}
-			for _, key := range []client.ObjectKey{journalKey(f.request.Key), history} {
+			for _, key := range []client.ObjectKey{format.Key(f.request.Key), history} {
 				object := journalProtectionMap(t, f, key)
 				if !reflect.DeepEqual(object.Finalizers, []string{"other.example/retain"}) {
 					t.Fatal("terminal release stranded a protected sibling or removed another controller's finalizer")
@@ -287,7 +287,7 @@ func TestJournalProtectionOrdersHistoricalReleaseAndRetainsIncompleteOrphans(t *
 					t.Fatal("late historical/current reconcile changed an accepted release")
 				}
 			}
-			current := journalProtectionMap(t, f, journalKey(f.request.Key))
+			current := journalProtectionMap(t, f, format.Key(f.request.Key))
 			current.Finalizers = nil
 			if err := f.client.Update(t.Context(), current); err != nil {
 				t.Fatal(err)
@@ -318,12 +318,12 @@ func TestJournalProtectionRetainsCorruptTerminalRecoveryRecord(t *testing.T) {
 	}
 	workspace = assertConditionContract(t, f, metav1.ConditionFalse, metav1.ConditionTrue)
 	driver := f.lifecycle(f.client)
-	cm, record, err := driver.read(t.Context(), f.request.Key)
+	cm, record, err := driver.Read(t.Context(), f.request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
 	record.DeletionPolicy = nil
-	if err := driver.save(t.Context(), cm, record); err != nil {
+	if err := driver.Save(t.Context(), cm, record); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := driver.Observe(t.Context(), f.request.Key); err == nil {
@@ -336,8 +336,8 @@ func TestJournalProtectionRetainsCorruptTerminalRecoveryRecord(t *testing.T) {
 	if err := f.client.Delete(t.Context(), workspace); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reconcileJournalProtection(t, f, journalKey(f.request.Key)); err == nil ||
-		!slices.Contains(journalProtectionMap(t, f, journalKey(f.request.Key)).Finalizers, journalProtectionFinalizer) {
+	if _, err := reconcileJournalProtection(t, f, format.Key(f.request.Key)); err == nil ||
+		!slices.Contains(journalProtectionMap(t, f, format.Key(f.request.Key)).Finalizers, format.Finalizer()) {
 		t.Fatal("GC release discarded a terminal record that public lifecycle recovery rejects")
 	}
 }

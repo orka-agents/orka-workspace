@@ -98,7 +98,7 @@ func TestDisabledProviderWithdrawsSignalsWithoutProgressingAllocation(t *testing
 			reconcileConditionContract(t, f)
 			waitForConditionReady(t, f)
 			identity := conditionContractWorkspace(t, f).Status.Allocation.Identity
-			before := journalProtectionMap(t, f, journalKey(f.request.Key)).DeepCopy()
+			before := journalProtectionMap(t, f, format.Key(f.request.Key)).DeepCopy()
 			disableConditionFixture(t, &f, admission, true)
 			result, err := reconcileDisabledFixture(t, f)
 			if err != nil || result.RequeueAfter <= time.Second {
@@ -108,7 +108,7 @@ func TestDisabledProviderWithdrawsSignalsWithoutProgressingAllocation(t *testing
 			if workspace.Status.Allocation == nil || workspace.Status.Allocation.Identity != identity || workspace.Status.ExternalID != identity.AllocationID {
 				t.Fatal("Disabled observation discarded the exact live fence")
 			}
-			if !reflect.DeepEqual(before, journalProtectionMap(t, f, journalKey(f.request.Key))) {
+			if !reflect.DeepEqual(before, journalProtectionMap(t, f, format.Key(f.request.Key))) {
 				t.Fatal("Disabled observation changed durable allocation intent")
 			}
 			workspace.Spec.DesiredState = api.ExecutionWorkspaceDesiredDeleted
@@ -160,7 +160,7 @@ func TestDisabledProviderLostJournalPreservesUncertaintyAndFence(t *testing.T) {
 	f := newConditionContractFixture(t)
 	reconcileConditionContract(t, f)
 	identity := conditionContractWorkspace(t, f).Status.Allocation.Identity
-	cm := journalProtectionMap(t, f, journalKey(f.request.Key))
+	cm := journalProtectionMap(t, f, format.Key(f.request.Key))
 	cm.Finalizers = nil
 	if err := f.client.Update(t.Context(), cm); err != nil {
 		t.Fatal(err)
@@ -207,7 +207,7 @@ func TestDisabledProviderGenericFixtureWithdrawsReadinessWithOptionalWorkload(t 
 				t.Fatal("generic fixture did not establish its simulation-only Ready status")
 			}
 			identity := workspace.Status.Allocation.Identity
-			before := journalProtectionMap(t, f, journalKey(request.Key)).DeepCopy()
+			before := journalProtectionMap(t, f, format.Key(request.Key)).DeepCopy()
 			if omitWorkload {
 				workspace.Spec.Workload = nil
 				if err := c.Update(t.Context(), workspace); err != nil {
@@ -220,7 +220,7 @@ func TestDisabledProviderGenericFixtureWithdrawsReadinessWithOptionalWorkload(t 
 				t.Fatalf("Disabled generic fixture spun or failed: %+v %v", result, err)
 			}
 			workspace = assertDisabledSignals(t, f, metav1.ConditionTrue)
-			if workspace.Status.Allocation.Identity != identity || !reflect.DeepEqual(before, journalProtectionMap(t, f, journalKey(request.Key))) {
+			if workspace.Status.Allocation.Identity != identity || !reflect.DeepEqual(before, journalProtectionMap(t, f, format.Key(request.Key))) {
 				t.Fatal("Disabled generic fixture changed durable allocation identity or intent")
 			}
 		})

@@ -66,7 +66,7 @@ func TestServiceAccountPodAdmissionPreservesExactSandboxStartup(t *testing.T) {
 			if err != nil || observed.State != workspaceprovider.AllocationReady || observed.Startup == nil || observed.Startup.Pod == nil || *observed.Startup.Pod != *created.Startup.Pod || observed.Identity != created.Identity {
 				t.Fatalf("API-normalized ServiceAccount lost its exact fence: %+v, %v", observed, err)
 			}
-			_, record, err := New(c).read(t.Context(), request.Key)
+			_, record, err := New(c).Read(t.Context(), request.Key)
 			if err != nil || !reflect.DeepEqual(&request, before) || !reflect.DeepEqual(&record.Request, before) {
 				t.Fatalf("comparison rewrote frozen ServiceAccount intent: %v", err)
 			}

@@ -46,7 +46,7 @@ func TestColdResumeRejectsLostStorageAndLivePod(t *testing.T) {
 			first := ready(t, c, request)
 			retired := suspended(t, c, request, first)
 			next := continuation(request, retired)
-			_, record, err := New(c).read(t.Context(), request.Key)
+			_, record, err := New(c).Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -93,7 +93,7 @@ func TestColdResumeRejectsLostStorageAndLivePod(t *testing.T) {
 			if _, err := New(c).EnsureAllocation(t.Context(), next); err == nil {
 				t.Fatal("unsafe cold resume was accepted")
 			}
-			_, after, err := New(c).read(t.Context(), request.Key)
+			_, after, err := New(c).Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -133,7 +133,7 @@ func TestResumeCannotRestartAfterConcurrentStop(t *testing.T) {
 	}
 	race := &resumeRaceClient{Client: c}
 	race.duringTemplateUpdate = func() error {
-		_, record, err := New(c).read(t.Context(), request.Key)
+		_, record, err := New(c).Read(t.Context(), request.Key)
 		if err != nil {
 			return err
 		}
@@ -154,7 +154,7 @@ func TestResumeCannotRestartAfterConcurrentStop(t *testing.T) {
 	if !race.done {
 		t.Fatal("race hook never ran")
 	}
-	_, record, err := New(c).read(t.Context(), request.Key)
+	_, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +191,7 @@ func TestDeleteBeforeReadinessStillWaitsForBackingPV(t *testing.T) {
 	if observed.State == workspaceprovider.AllocationDeleted {
 		t.Fatal("deletion completed before downstream native cleanup")
 	}
-	_, record, err := New(c).read(t.Context(), request.Key)
+	_, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}

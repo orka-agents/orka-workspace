@@ -59,7 +59,7 @@ func cleanupFixture(t *testing.T) (client.Client, workspaceprovider.WorkloadRequ
 			t.Fatal(err)
 		}
 		if observed.State == workspaceprovider.AllocationStopped {
-			_, record, err := New(c).read(t.Context(), request.Key)
+			_, record, err := New(c).Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -206,7 +206,7 @@ func TestDeleteAllocationPreservesPVCReplacedAtSandboxDeletion(t *testing.T) {
 	c, request := fixture(t, true)
 	first := ready(t, c, request)
 	suspended(t, c, request, first)
-	_, record, err := New(c).read(t.Context(), request.Key)
+	_, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,7 +295,7 @@ func TestDeleteAllocationPreservesPVCReplacedAtSandboxDeletion(t *testing.T) {
 	if tracked.deletes != deletes {
 		t.Fatal("cleanup retry deleted a replacement descendant")
 	}
-	_, after, err := New(c).read(t.Context(), request.Key)
+	_, after, err := New(c).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -369,7 +369,7 @@ func TestDeleteAllocationWaitsForExactPVAbsence(t *testing.T) {
 			c, request := fixture(t, true)
 			first := ready(t, c, request)
 			suspended(t, c, request, first)
-			_, record, err := New(c).read(t.Context(), request.Key)
+			_, record, err := New(c).Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -435,7 +435,7 @@ func TestDeleteAllocationPreservesPVCReplacedAtPVCDeletion(t *testing.T) {
 	c, request := fixture(t, true)
 	first := ready(t, c, request)
 	suspended(t, c, request, first)
-	_, record, err := New(c).read(t.Context(), request.Key)
+	_, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
