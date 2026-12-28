@@ -202,6 +202,9 @@ func proveNoNativeEvidence(_ context.Context, _ client.Client, workspace *api.Ex
 	return nil
 }
 
+// RetainsData holds for every record whose profile suspends to data.
+func (r *journalRecord) RetainsData() bool { return r.SuspendEnabled }
+
 func validateJournalRecord(record *journalRecord) error {
 	if err := validateJournalStructure(record); err != nil {
 		return err

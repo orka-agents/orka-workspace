@@ -168,13 +168,17 @@ func declared(object client.Object) any {
 	}
 }
 
-// owned reports an object with exactly the desired identity and ownership.
+// owned reports an object with exactly the desired identity and ownership. An
+// anchor has no owner, so its immutable journal binding is its ownership.
 func owned(actual, desired client.Object, ref objectReference) bool {
 	actualLabels := maps.Clone(actual.GetLabels())
 	if _, template := desired.(*extv1beta1.SandboxTemplate); template && actualLabels[sandboxv1beta1.SandboxTemplateRefHashLabel] == sandboxcontrollers.NameHash(desired.GetName()) {
 		// Upstream v1.0.3 publishes this deterministic reference hash on its
 		// own template once reconciled. It adds no ownership authority.
 		delete(actualLabels, sandboxv1beta1.SandboxTemplateRefHashLabel)
+	}
+	if _, anchor := desired.(*corev1.ConfigMap); anchor && (actual.GetDeletionTimestamp() != nil || !apiequality.Semantic.DeepEqual(declared(actual), declared(desired))) {
+		return false
 	}
 	return client.ObjectKeyFromObject(actual) == client.ObjectKeyFromObject(desired) && actual.GetUID() != "" && (ref.UID == "" || actual.GetUID() == ref.UID) &&
 		maps.Equal(actualLabels, desired.GetLabels()) && apiequality.Semantic.DeepEqual(actual.GetOwnerReferences(), desired.GetOwnerReferences())

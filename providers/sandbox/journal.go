@@ -143,6 +143,9 @@ func (r *journalRecord) key(name string) types.NamespacedName {
 	return types.NamespacedName{Namespace: r.Namespace, Name: name}
 }
 
+// RetainsData holds for every record with a durable volume.
+func (r *journalRecord) RetainsData() bool { return r.Volume != nil }
+
 // claimName is the PVC upstream derives from the durable volume and Sandbox.
 func (r *journalRecord) claimName() string { return durableVolumeName + "-" + r.Claim.Name }
 

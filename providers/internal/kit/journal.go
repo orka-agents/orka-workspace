@@ -53,6 +53,11 @@ type Record struct {
 // Common returns the shared part of a provider's record.
 func (r *Record) Common() *Record { return r }
 
+// RetainsData reports that a successor must prove it continues this record's
+// data. A provider with durable storage answers from its frozen configuration:
+// a missing proof must refuse the successor, not waive the requirement.
+func (r *Record) RetainsData() bool { return r.Observation.RetainedData != nil }
+
 // Withdrawn is the observation without its startup claim.
 func (r *Record) Withdrawn() sdk.AllocationObservation {
 	observed := r.Observation
@@ -110,6 +115,7 @@ func (e *LostError) Error() string { return e.Reason }
 type RecordPointer[R any] interface {
 	*R
 	Common() *Record
+	RetainsData() bool
 }
 
 // UIDMarker names one exact journal object lifetime.
@@ -349,7 +355,7 @@ func (j Journal[R, P]) next(ctx context.Context, cm *corev1.ConfigMap, previous 
 	if common.Operation == OperationDelete {
 		return nil, sdk.ErrRequestConflict
 	}
-	if err := sdk.ValidateWorkloadTransition(&common.Request, request, &common.Observation, common.Observation.RetainedData != nil); err != nil {
+	if err := sdk.ValidateWorkloadTransition(&common.Request, request, &common.Observation, previous.RetainsData()); err != nil {
 		return nil, err
 	}
 	if err := j.Require(ctx, cm, previous); err != nil {

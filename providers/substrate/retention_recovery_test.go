@@ -237,3 +237,32 @@ func deleteHistories(t *testing.T, c client.Client) {
 		}
 	}
 }
+
+// Stop can retire an instance after its checkpoint was captured but before
+// suspension proved it. That checkpoint must not seed a successor.
+func TestSuccessorRequiresRetainedDataProof(t *testing.T) {
+	c, native, request := fixture(t, true)
+	first := ready(t, c, native, request)
+	retired(t, c, native, request, first.Identity, true)
+	cm, record, err := driver(c, native).Read(t.Context(), request.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record.Operation, record.Observation.RetainedData = kit.OperationStop, nil
+	if record.Checkpoint == nil {
+		t.Fatal("suspension captured no checkpoint")
+	}
+	if err := driver(c, native).Save(t.Context(), cm, record); err != nil {
+		t.Fatal(err)
+	}
+	next := *request.DeepCopy()
+	next.Sequence++
+	next.PreviousInstance = &first.Identity
+	next.Revision, _ = sdk.WorkloadRevision(next)
+	if err := admit(c)(t.Context(), next); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := driver(c, native).EnsureAllocation(t.Context(), next); err == nil || !strings.Contains(err.Error(), "verified retained data") {
+		t.Fatalf("successor started without retained data proof: %v", err)
+	}
+}
