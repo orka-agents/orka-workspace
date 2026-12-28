@@ -152,7 +152,7 @@ func TestNativeNamespaceFieldUsesEffectiveRuntimeNamespace(t *testing.T) {
 				t.Fatal(err)
 			}
 			ready(t, c, native, request)
-			_, record, err := driver(c, native).read(t.Context(), request.Key)
+			_, record, err := driver(c, native).Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -243,7 +243,7 @@ func TestNativeSupportsMatchingRuntimeDefaultsAndExactDurableMount(t *testing.T)
 	if observed.Startup == nil || observed.Startup.Process == nil {
 		t.Fatal("matching native intent did not produce sealed process evidence")
 	}
-	_, record, err := driver(c, native).read(t.Context(), request.Key)
+	_, record, err := driver(c, native).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}

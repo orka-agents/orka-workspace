@@ -147,7 +147,7 @@ func (d *Lifecycle) verifySuspension(ctx context.Context, cm *corev1.ConfigMap, 
 
 func (d *Lifecycle) journalRetirement(ctx context.Context, cm *corev1.ConfigMap, record *journalRecord, operation kit.Operation) error {
 	record.Operation = operation
-	record.Observation = record.Pending()
+	record.Observation = record.Withdrawn()
 	return d.Save(ctx, cm, record)
 }
 

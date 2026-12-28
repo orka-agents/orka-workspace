@@ -28,10 +28,7 @@ func TestNativeSecurityPreservesOnlyAdmittedCapabilities(t *testing.T) {
 			Privileged: new(false), ReadOnlyRootFilesystem: new(false), Capabilities: capabilities,
 		}
 		original := request.DeepCopy()
-		record, err := newRecord(request)
-		if err != nil {
-			t.Fatal(err)
-		}
+		record := newRecord(request)
 		compiled, err := compileContainer(record)
 		if err != nil {
 			t.Fatal(err)
@@ -144,7 +141,7 @@ func TestNativeRejectsUnsupportedSecurityBeforeEffects(t *testing.T) {
 			if native.boots != 0 || len(native.actors) != 0 || len(native.templates) != 1 || len(native.workers) != 0 {
 				t.Fatal("unsupported security intent created native compute or a template")
 			}
-			if err := c.Get(t.Context(), journalKey(request.Key), &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
+			if err := c.Get(t.Context(), format.Key(request.Key), &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
 				t.Fatalf("unsupported security intent created an allocation journal: %v", err)
 			}
 		})

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -44,7 +45,7 @@ func TestCheckpointNewExportRequiresAvailableExactProvider(t *testing.T) {
 				}
 			case "missing source":
 				workspace := &api.ExecutionWorkspace{}
-				if err := c.Get(t.Context(), clientKey(request.Key), workspace); err != nil {
+				if err := c.Get(t.Context(), kit.WorkspaceKey(request.Key), workspace); err != nil {
 					t.Fatal(err)
 				}
 				if err := c.Delete(t.Context(), workspace, client.Preconditions{UID: &workspace.UID}); err != nil {

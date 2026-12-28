@@ -53,8 +53,8 @@ type Record struct {
 // Common returns the shared part of a provider's record.
 func (r *Record) Common() *Record { return r }
 
-// Pending is the observation of an instance that is not serving.
-func (r *Record) Pending() sdk.AllocationObservation {
+// Withdrawn is the observation without its startup claim.
+func (r *Record) Withdrawn() sdk.AllocationObservation {
 	observed := r.Observation
 	observed.State = sdk.AllocationPending
 	observed.Startup = nil
@@ -319,7 +319,7 @@ func (j Journal[R, P]) Ensure(ctx context.Context, request sdk.WorkloadRequest, 
 		err = j.FailLost(ctx, cm, record, allocation.Converge(cm, record))
 		observed = record.Common().Observation
 		if errors.Is(err, ErrPending) {
-			observed = record.Common().Pending()
+			observed = record.Common().Withdrawn()
 		}
 		return Settled(err)
 	})
@@ -474,13 +474,14 @@ func (j Journal[R, P]) Update(ctx context.Context, key sdk.AllocationKey, identi
 			return err
 		}
 		err = Settled(operation(cm, record))
-		observed = record.Common().Observation
+		if observed = record.Common().Observation; err != nil {
+			// A failed operation proves nothing beyond the exact fence.
+			observed = record.Common().Withdrawn()
+			observed.RetainedData, observed.Disposition = nil, nil
+		}
 		return err
 	})
-	if err != nil {
-		return sdk.AllocationObservation{}, err
-	}
-	return observed, nil
+	return observed, err
 }
 
 // Fail records a terminal exact-instance failure. Startup evidence is
@@ -491,7 +492,7 @@ func (j Journal[R, P]) Fail(ctx context.Context, cm *corev1.ConfigMap, record P,
 		return nil
 	}
 	common.Failure = reason
-	common.Observation = common.Pending()
+	common.Observation = common.Withdrawn()
 	return j.Save(ctx, cm, record)
 }
 

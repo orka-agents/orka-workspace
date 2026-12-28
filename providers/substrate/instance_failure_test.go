@@ -2,10 +2,11 @@ package substrate
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
 
 	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
 	pb "github.com/orka-agents/orka-workspace/providers/substrate/nativepb"
@@ -23,11 +24,11 @@ import (
 func reconcileFailureFixture(t *testing.T, c client.Client, native *nativeFixture, request sdk.WorkloadRequest) *api.ExecutionWorkspace {
 	t.Helper()
 	r := &ExecutionWorkspaceReconciler{Client: c, Control: native, Config: Config{RouterEndpoint: fixtureRouter}}
-	if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: clientKey(request.Key)}); err != nil {
+	if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: kit.WorkspaceKey(request.Key)}); err != nil {
 		t.Fatal(err)
 	}
 	workspace := &api.ExecutionWorkspace{}
-	if err := c.Get(t.Context(), clientKey(request.Key), workspace); err != nil {
+	if err := c.Get(t.Context(), kit.WorkspaceKey(request.Key), workspace); err != nil {
 		t.Fatal(err)
 	}
 	return workspace
@@ -46,7 +47,7 @@ func TestLostNativeActorFailsWithoutRestartAndRetiresOnlyByCoreStop(t *testing.T
 		t.Run(mode, func(t *testing.T) {
 			c, native, request := fixture(t, false)
 			identity := ready(t, c, native, request).Identity
-			_, record, err := driver(c, native).read(t.Context(), request.Key)
+			_, record, err := driver(c, native).Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -66,7 +67,7 @@ func TestLostNativeActorFailsWithoutRestartAndRetiresOnlyByCoreStop(t *testing.T
 				t.Fatalf("lost instance was not reported as a failed exact fence: %s %+v", workspace.Status.State, a)
 			}
 			provisioned := sdk.FindCondition(workspace.Status.Conditions, string(api.ConditionWorkspaceProvisioned))
-			if provisioned == nil || provisioned.Status != metav1.ConditionFalse || provisioned.Reason != instanceFailedReason || !strings.Contains(provisioned.Message, "uncertain work is never replayed") {
+			if provisioned == nil || provisioned.Status != metav1.ConditionFalse || provisioned.Reason != kit.ReasonInstanceFailed || !strings.Contains(provisioned.Message, "uncertain work is never replayed") {
 				t.Fatalf("failure cause is not visible in status: %+v", provisioned)
 			}
 			if sdk.ConditionIsTrue(workspace.Status.Conditions, string(api.ConditionWorkspaceDataPlaneReady)) {
@@ -83,10 +84,10 @@ func TestLostNativeActorFailsWithoutRestartAndRetiresOnlyByCoreStop(t *testing.T
 			updateFailureWorkspace(t, c, workspace)
 			native.failAfter = "assignments"
 			r := &ExecutionWorkspaceReconciler{Client: c, Control: native, Config: Config{RouterEndpoint: fixtureRouter}}
-			if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: clientKey(request.Key)}); err == nil {
+			if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: kit.WorkspaceKey(request.Key)}); err == nil {
 				t.Fatal("transient cleanup error was hidden")
 			}
-			if err := c.Get(t.Context(), clientKey(request.Key), workspace); err != nil || workspace.Status.State != api.ExecutionWorkspaceStateFailed {
+			if err := c.Get(t.Context(), kit.WorkspaceKey(request.Key), workspace); err != nil || workspace.Status.State != api.ExecutionWorkspaceStateFailed {
 				t.Fatalf("transient cleanup error made the failed instance %s: %v", workspace.Status.State, err)
 			}
 			for range 20 {
@@ -155,7 +156,7 @@ func TestNativeBootTimeoutFailsAllocationWithoutProcessEvidence(t *testing.T) {
 			break
 		}
 	}
-	cm, record, err := d.read(t.Context(), request.Key)
+	cm, record, err := d.Read(t.Context(), request.Key)
 	if err != nil || !record.BootRequested || record.StartedAt.IsZero() {
 		t.Fatalf("boot was not issued with a recorded start: %v", err)
 	}
@@ -164,24 +165,24 @@ func TestNativeBootTimeoutFailsAllocationWithoutProcessEvidence(t *testing.T) {
 	}
 	// A journal without a recorded start begins the window on its next pass.
 	record.StartedAt = metav1.Time{}
-	if err := d.save(t.Context(), cm, record); err != nil {
+	if err := d.Save(t.Context(), cm, record); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.EnsureAllocation(t.Context(), request); err != nil {
 		t.Fatal(err)
 	}
-	if cm, record, err = d.read(t.Context(), request.Key); err != nil || record.StartedAt.IsZero() || record.Failure != "" {
+	if cm, record, err = d.Read(t.Context(), request.Key); err != nil || record.StartedAt.IsZero() || record.Failure != "" {
 		t.Fatalf("missing boot start was not initialized: %v", err)
 	}
 	record.StartedAt = metav1.NewTime(time.Now().Add(-defaultNativeBootTimeout - time.Minute))
-	if err := d.save(t.Context(), cm, record); err != nil {
+	if err := d.Save(t.Context(), cm, record); err != nil {
 		t.Fatal(err)
 	}
 	observed, err := d.EnsureAllocation(t.Context(), request)
 	if err != nil || observed.State != sdk.AllocationPending || observed.Startup != nil {
 		t.Fatalf("expired boot did not fail closed: %+v %v", observed, err)
 	}
-	if _, record, err = d.read(t.Context(), request.Key); err != nil || !strings.Contains(record.Failure, "no process evidence within 6m0s") {
+	if _, record, err = d.Read(t.Context(), request.Key); err != nil || !strings.Contains(record.Failure, "no process evidence within 6m0s") {
 		t.Fatalf("expired boot did not record a failure: %q %v", record.Failure, err)
 	}
 	if _, err := d.EnsureAllocation(t.Context(), request); err != nil || resumes != 1 {
@@ -230,7 +231,7 @@ func TestRejectedNativeBootIsRetriedButUnknownOutcomeIsNot(t *testing.T) {
 func TestDataOnlyProfileRunsWithoutSessionReuse(t *testing.T) {
 	c, native, request := fixture(t, true)
 	workspace := &api.ExecutionWorkspace{}
-	if err := c.Get(t.Context(), clientKey(request.Key), workspace); err != nil {
+	if err := c.Get(t.Context(), kit.WorkspaceKey(request.Key), workspace); err != nil {
 		t.Fatal(err)
 	}
 	workspace.Spec.SessionRef = nil
@@ -238,7 +239,7 @@ func TestDataOnlyProfileRunsWithoutSessionReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	ready(t, c, native, request)
-	_, record, err := driver(c, native).read(t.Context(), request.Key)
+	_, record, err := driver(c, native).Read(t.Context(), request.Key)
 	if err != nil || !record.SuspendEnabled {
 		t.Fatalf("session-less DataOnly workspace lost its durable layout: %v", err)
 	}
@@ -258,7 +259,7 @@ func TestLostResumedActorExportsInheritedCheckpointOnlyByExplicitRecovery(t *tes
 		t.Fatal(err)
 	}
 	ready(t, c, native, next)
-	_, record, err := driver(c, native).read(t.Context(), request.Key)
+	_, record, err := driver(c, native).Read(t.Context(), request.Key)
 	if err != nil || record.Checkpoint != nil || record.InheritedCatalog == nil {
 		t.Fatalf("resumed successor does not carry only its inherited checkpoint: %v", err)
 	}
@@ -312,7 +313,7 @@ func (c *journalReadFailsOnce) Get(ctx context.Context, key client.ObjectKey, ob
 func TestUnreadableFailureRecordNeverSelectsSuspensionOrLiveState(t *testing.T) {
 	c, native, request := fixture(t, true)
 	identity := ready(t, c, native, request).Identity
-	_, record, err := driver(c, native).read(t.Context(), request.Key)
+	_, record, err := driver(c, native).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -325,12 +326,12 @@ func TestUnreadableFailureRecordNeverSelectsSuspensionOrLiveState(t *testing.T) 
 	workspace.Spec.Retirement = &api.WorkloadRetirement{Sequence: request.Sequence, Identity: identity, Action: api.WorkloadRetirementSuspend}
 	updateFailureWorkspace(t, c, workspace)
 	// Observe reads the journal first; the failure lookup's read then fails.
-	flaky := &journalReadFailsOnce{Client: c, journal: journalKey(request.Key), skip: 1}
+	flaky := &journalReadFailsOnce{Client: c, journal: format.Key(request.Key), skip: 1}
 	r := &ExecutionWorkspaceReconciler{Client: flaky, Control: native, Config: Config{RouterEndpoint: fixtureRouter}}
-	if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: clientKey(request.Key)}); err == nil || !flaky.fired {
+	if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: kit.WorkspaceKey(request.Key)}); err == nil || !flaky.fired {
 		t.Fatalf("unreadable failure record was hidden: fired=%v err=%v", flaky.fired, err)
 	}
-	if err := c.Get(t.Context(), clientKey(request.Key), workspace); err != nil || workspace.Status.State != api.ExecutionWorkspaceStateFailed {
+	if err := c.Get(t.Context(), kit.WorkspaceKey(request.Key), workspace); err != nil || workspace.Status.State != api.ExecutionWorkspaceStateFailed {
 		t.Fatalf("unreadable failure record made the instance %s: %v", workspace.Status.State, err)
 	}
 	if native.suspends != 0 {
@@ -349,7 +350,7 @@ func TestUnreadableFailureRecordNeverSelectsSuspensionOrLiveState(t *testing.T) 
 func TestActiveAttachmentNeverHidesFailedStateFromAnUnreadableJournal(t *testing.T) {
 	c, native, request := fixture(t, false)
 	ready(t, c, native, request)
-	_, record, err := driver(c, native).read(t.Context(), request.Key)
+	_, record, err := driver(c, native).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -366,12 +367,12 @@ func TestActiveAttachmentNeverHidesFailedStateFromAnUnreadableJournal(t *testing
 	}
 	// The pass takes the failure record from the journal its observation
 	// read, so that read is the one that fails.
-	flaky := &journalReadFailsOnce{Client: c, journal: journalKey(request.Key)}
+	flaky := &journalReadFailsOnce{Client: c, journal: format.Key(request.Key)}
 	r := &ExecutionWorkspaceReconciler{Client: flaky, Control: native, Config: Config{RouterEndpoint: fixtureRouter}}
-	if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: clientKey(request.Key)}); err == nil || !flaky.fired {
+	if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: kit.WorkspaceKey(request.Key)}); err == nil || !flaky.fired {
 		t.Fatalf("unreadable failure record was hidden: fired=%v err=%v", flaky.fired, err)
 	}
-	if err := c.Get(t.Context(), clientKey(request.Key), workspace); err != nil || workspace.Status.State != api.ExecutionWorkspaceStateFailed || workspace.Status.AttachedEpoch != 1 {
+	if err := c.Get(t.Context(), kit.WorkspaceKey(request.Key), workspace); err != nil || workspace.Status.State != api.ExecutionWorkspaceStateFailed || workspace.Status.AttachedEpoch != 1 {
 		t.Fatalf("attachment acknowledgement replaced Failed with %s (epoch %d): %v", workspace.Status.State, workspace.Status.AttachedEpoch, err)
 	}
 }
@@ -379,7 +380,7 @@ func TestActiveAttachmentNeverHidesFailedStateFromAnUnreadableJournal(t *testing
 func TestActorLossIsReportedWhenItsWorkerPoolIsAlsoGone(t *testing.T) {
 	c, native, request := fixture(t, false)
 	ready(t, c, native, request)
-	_, record, err := driver(c, native).read(t.Context(), request.Key)
+	_, record, err := driver(c, native).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -399,7 +400,7 @@ func TestActorLossIsReportedWhenItsWorkerPoolIsAlsoGone(t *testing.T) {
 func TestFailedInstanceDoesNotPollStaleRetirement(t *testing.T) {
 	c, native, request := fixture(t, true)
 	identity := ready(t, c, native, request).Identity
-	_, record, err := driver(c, native).read(t.Context(), request.Key)
+	_, record, err := driver(c, native).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -411,21 +412,12 @@ func TestFailedInstanceDoesNotPollStaleRetirement(t *testing.T) {
 	workspace.Spec.Retirement = &api.WorkloadRetirement{Sequence: request.Sequence + 1, Identity: identity, Action: api.WorkloadRetirementStop}
 	updateFailureWorkspace(t, c, workspace)
 	r := &ExecutionWorkspaceReconciler{Client: c, Control: native, Config: Config{RouterEndpoint: fixtureRouter}}
-	result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: clientKey(request.Key)})
-	if err != nil || result.RequeueAfter != providerHeartbeatPeriod {
+	result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: kit.WorkspaceKey(request.Key)})
+	if err != nil || result.RequeueAfter != kit.HeartbeatPeriod {
 		t.Fatalf("stale retirement kept a failed workspace polling: %+v %v", result, err)
 	}
-	if err := c.Get(t.Context(), clientKey(request.Key), workspace); err != nil || workspace.Status.Allocation.State == sdk.AllocationStopped {
+	if err := c.Get(t.Context(), kit.WorkspaceKey(request.Key), workspace); err != nil || workspace.Status.Allocation.State == sdk.AllocationStopped {
 		t.Fatalf("stale retirement stopped the failed instance: %v", err)
-	}
-}
-
-func TestFailureLookupRejectsAnotherInstanceJournal(t *testing.T) {
-	c, native, request := fixture(t, true)
-	identity := ready(t, c, native, request).Identity
-	identity.InstanceID += "-other"
-	if _, err := driver(c, native).failure(t.Context(), request.Key, identity); !errors.Is(err, sdk.ErrStaleIdentity) {
-		t.Fatalf("another instance's journal was trusted: %v", err)
 	}
 }
 
@@ -445,7 +437,7 @@ func (c *journalMissing) Get(ctx context.Context, key client.ObjectKey, object c
 func TestFailedInstanceWithMissingJournalStaysFailedWithoutCleanup(t *testing.T) {
 	c, native, request := fixture(t, true)
 	identity := ready(t, c, native, request).Identity
-	_, record, err := driver(c, native).read(t.Context(), request.Key)
+	_, record, err := driver(c, native).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -456,12 +448,12 @@ func TestFailedInstanceWithMissingJournalStaysFailedWithoutCleanup(t *testing.T)
 	}
 	workspace.Spec.Retirement = &api.WorkloadRetirement{Sequence: request.Sequence, Identity: identity, Action: api.WorkloadRetirementStop}
 	updateFailureWorkspace(t, c, workspace)
-	missing := &journalMissing{Client: c, journal: journalKey(request.Key)}
+	missing := &journalMissing{Client: c, journal: format.Key(request.Key)}
 	r := &ExecutionWorkspaceReconciler{Client: missing, Control: native, Config: Config{RouterEndpoint: fixtureRouter}}
-	if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: clientKey(request.Key)}); err == nil {
+	if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: kit.WorkspaceKey(request.Key)}); err == nil {
 		t.Fatal("missing journal after allocation evidence was hidden")
 	}
-	if err := c.Get(t.Context(), clientKey(request.Key), workspace); err != nil || workspace.Status.State != api.ExecutionWorkspaceStateFailed || workspace.Status.Allocation.State == sdk.AllocationStopped {
+	if err := c.Get(t.Context(), kit.WorkspaceKey(request.Key), workspace); err != nil || workspace.Status.State != api.ExecutionWorkspaceStateFailed || workspace.Status.Allocation.State == sdk.AllocationStopped {
 		t.Fatalf("missing journal left %s %+v: %v", workspace.Status.State, workspace.Status.Allocation, err)
 	}
 }
@@ -484,7 +476,7 @@ func actorLossDuringSuspendCapture(t *testing.T, mode string) {
 	if _, err := d.SuspendInstance(t.Context(), request.Key, first.Identity, nil); err != nil {
 		t.Fatal(err)
 	}
-	_, record, err := d.read(t.Context(), request.Key)
+	_, record, err := d.Read(t.Context(), request.Key)
 	if err != nil || record.Pending == nil || !record.Pending.SuspendIssued {
 		t.Fatalf("capture did not start: %v", err)
 	}
@@ -496,7 +488,7 @@ func actorLossDuringSuspendCapture(t *testing.T, mode string) {
 	}
 
 	workspace := &api.ExecutionWorkspace{}
-	if err := c.Get(t.Context(), clientKey(request.Key), workspace); err != nil {
+	if err := c.Get(t.Context(), kit.WorkspaceKey(request.Key), workspace); err != nil {
 		t.Fatal(err)
 	}
 	workspace.Spec.Retirement = &api.WorkloadRetirement{Sequence: request.Sequence, Identity: first.Identity, Action: api.WorkloadRetirementSuspend}

@@ -173,7 +173,7 @@ func (d *Lifecycle) observeReady(ctx context.Context, record *journalRecord) err
 		return err
 	}
 	observed := record.Observation
-	record.Observation = record.Pending()
+	record.Observation = record.Withdrawn()
 	sb, err := d.sandbox(ctx, record)
 	if err != nil || sb.DeletionTimestamp != nil || sb.Spec.OperatingMode == sandboxv1beta1.SandboxOperatingModeSuspended {
 		return client.IgnoreNotFound(err)

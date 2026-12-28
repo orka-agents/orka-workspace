@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
 	sdk "github.com/orka-agents/orka-workspace/sdk"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -180,7 +181,7 @@ func TestCheckpointUnacquiredExportOrphanPreservesCatalogReleaseEvidence(t *test
 	}
 	allocationDeleted(t, c, native, source, stopped.Identity)
 	workspace := &api.ExecutionWorkspace{}
-	if err := c.Get(t.Context(), clientKey(source.Key), workspace); err != nil {
+	if err := c.Get(t.Context(), kit.WorkspaceKey(source.Key), workspace); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Delete(t.Context(), workspace, client.Preconditions{UID: &workspace.UID}); err != nil {
@@ -265,7 +266,7 @@ func TestCheckpointExportOrphanRetainsCatalogBeforeExactRelease(t *testing.T) {
 			// Remove the source object so catalog GC can finish; the index's
 			// receipt must remain sufficient after the catalog is absent.
 			workspace := &api.ExecutionWorkspace{}
-			if err := c.Get(t.Context(), clientKey(source.Key), workspace); err != nil {
+			if err := c.Get(t.Context(), kit.WorkspaceKey(source.Key), workspace); err != nil {
 				t.Fatal(err)
 			}
 			if err := c.Delete(t.Context(), workspace, client.Preconditions{UID: &workspace.UID}); err != nil {
@@ -323,7 +324,7 @@ func TestCheckpointExportLegacyProtectionAndFailureBoundaries(t *testing.T) {
 				t.Fatal("unprotected or released index acquired a new imported native instance")
 			}
 			before := checkpointIndex(t, c, cp)
-			_, record, err := driver(c, native).read(t.Context(), source.Key)
+			_, record, err := driver(c, native).Read(t.Context(), source.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -446,7 +447,7 @@ func TestCheckpointExportReleaseCASLossRecoversWithoutCatalog(t *testing.T) {
 				t.Fatal(err)
 			}
 			workspace := &api.ExecutionWorkspace{}
-			if err := c.Get(t.Context(), clientKey(source.Key), workspace); err != nil {
+			if err := c.Get(t.Context(), kit.WorkspaceKey(source.Key), workspace); err != nil {
 				t.Fatal(err)
 			}
 			if err := c.Delete(t.Context(), workspace, client.Preconditions{UID: &workspace.UID}); err != nil {
@@ -500,7 +501,7 @@ func TestCheckpointRetirementFreezesExactTransfersAndRejectsLateRestore(t *testi
 	}
 	// Publish a late, independently identified restore after the snapshot.
 	lateWorkspace := &api.ExecutionWorkspace{}
-	if err := c.Get(t.Context(), clientKey(existing.Key), lateWorkspace); err != nil {
+	if err := c.Get(t.Context(), kit.WorkspaceKey(existing.Key), lateWorkspace); err != nil {
 		t.Fatal(err)
 	}
 	lateWorkspace.Name, lateWorkspace.UID, lateWorkspace.ResourceVersion = "late-fork", "late-fork-uid", ""
@@ -581,7 +582,7 @@ func TestCheckpointLateRestoreBetweenReleaseScanAndLostResponseRetry(t *testing.
 	}
 	// Publish another exact admission before the release controller retries.
 	workspace := &api.ExecutionWorkspace{}
-	if err := c.Get(t.Context(), clientKey(late.Key), workspace); err != nil {
+	if err := c.Get(t.Context(), kit.WorkspaceKey(late.Key), workspace); err != nil {
 		t.Fatal(err)
 	}
 	workspace.Name, workspace.UID, workspace.ResourceVersion = "retry-fork", "retry-fork-uid", ""
@@ -636,7 +637,7 @@ func TestCheckpointFrozenTransferWithdrawalCancelsWaitWithoutReleasingOwnedData(
 				t.Fatal("exact pending transfer was not frozen", err)
 			}
 			workspace := &api.ExecutionWorkspace{}
-			if err := c.Get(t.Context(), clientKey(fork.Key), workspace); err != nil {
+			if err := c.Get(t.Context(), kit.WorkspaceKey(fork.Key), workspace); err != nil {
 				t.Fatal(err)
 			}
 			workspace.Spec.CoreAdmission = nil
@@ -746,7 +747,7 @@ func TestCheckpointIndexCreateAfterSourceCollectionRetiresOnlyMetadata(t *testin
 				// CREATE is still in flight and no index is yet visible to GC.
 				allocationDeleted(t, c, native, source, stopped.Identity)
 				workspace := &api.ExecutionWorkspace{}
-				if err := c.Get(ctx, clientKey(source.Key), workspace); err != nil {
+				if err := c.Get(ctx, kit.WorkspaceKey(source.Key), workspace); err != nil {
 					t.Fatal(err)
 				}
 				if err := c.Delete(ctx, workspace, client.Preconditions{UID: &workspace.UID}); err != nil {
@@ -1047,7 +1048,7 @@ func TestCheckpointDelayedCreateDuringCatalogDeletionKeepsNeverIssuedProof(t *te
 		}
 		allocationDeleted(t, c, native, source, stopped.Identity)
 		workspace := &api.ExecutionWorkspace{}
-		if err := c.Get(ctx, clientKey(source.Key), workspace); err != nil {
+		if err := c.Get(ctx, kit.WorkspaceKey(source.Key), workspace); err != nil {
 			t.Fatal(err)
 		}
 		if err := c.Delete(ctx, workspace, client.Preconditions{UID: &workspace.UID}); err != nil {

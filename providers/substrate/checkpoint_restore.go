@@ -7,12 +7,12 @@ import (
 	"reflect"
 
 	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
 	sdk "github.com/orka-agents/orka-workspace/sdk"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
@@ -33,102 +33,40 @@ func (d *Lifecycle) verifyInheritedCheckpoint(ctx context.Context, record *journ
 	return d.verifyCheckpoint(ctx, record.InheritedCheckpoint)
 }
 
+// importCheckpoint acquires the exact retained artifact a first sequence
+// restores from, before any native object exists.
 func (d *Lifecycle) importCheckpoint(ctx context.Context, cm *corev1.ConfigMap, record *journalRecord) error {
-	ref := record.Request.RestoreFrom
+	key, ref := record.Request.Key, record.Request.RestoreFrom
 	if ref == nil || record.Request.Sequence != 1 {
 		return nil
 	}
 	if !record.SuspendEnabled {
 		return fmt.Errorf("checkpoint restore requires a DataOnly profile")
 	}
-	owner := workspaceArtifactOwner(record.Request.Key)
-	publicOwner := "checkpoint:" + record.Request.Key.Namespace + "/" + ref.Name + ":" + string(ref.UID)
-	var artifact *checkpointArtifact
-	var reference *catalogReference
-	if record.InheritedCatalog != nil {
-		_, existing, err := d.readCatalogReference(ctx, record.Request.Key.Namespace, record.InheritedCatalog)
-		if err != nil {
-			return err
-		}
-		artifact, reference = existing, record.InheritedCatalog
-	} else {
-		// Ownership may have committed before the import journal write was
-		// lost. Recover it even if the public checkpoint has since finalized.
-		items, err := d.listCatalogs(ctx, record.Request.Key.Namespace)
-		if err != nil {
-			return err
-		}
-		for _, item := range items {
-			catalogCM, candidate, err := d.readCatalog(ctx, client.ObjectKeyFromObject(&item))
-			if err != nil {
-				return err
-			}
-			_, exported := candidate.Owners[publicOwner]
-			if candidate.Digest == ref.Digest && candidate.Owners[owner] && exported {
-				if artifact != nil {
-					return fmt.Errorf("checkpoint import has ambiguous ownership")
-				}
-				artifact, reference = candidate, artifactReference(catalogCM, candidate)
-			}
-		}
-		if artifact == nil {
-			checkpoint := &api.ExecutionWorkspaceCheckpoint{}
-			if err := d.client.Get(ctx, types.NamespacedName{Namespace: record.Request.Key.Namespace, Name: ref.Name}, checkpoint); err != nil {
-				return err
-			}
-			indexCM, index, err := d.readExport(ctx, checkpoint)
-			if err != nil {
-				return err
-			}
-			if err := requireExportProtection(indexCM); err != nil {
-				return err
-			}
-			if index.AcquisitionIssued != nil && !*index.AcquisitionIssued {
-				return fmt.Errorf("checkpoint export never issued its retained-reference acquisition")
-			}
-			ready := meta.FindStatusCondition(checkpoint.Status.Conditions, "Ready")
-			readyForImport := checkpoint.DeletionTimestamp == nil && !index.Retiring && checkpoint.Status.Phase == "Ready" && ready != nil && ready.Status == metav1.ConditionTrue && ready.ObservedGeneration == checkpoint.Generation
-			retiringTransfer := checkpoint.DeletionTimestamp != nil && controllerutil.ContainsFinalizer(checkpoint, checkpointFinalizer) && checkpoint.Status.Phase == "Deleting" && index.allowsRetiringTransfer(record.Request)
-			if checkpoint.UID != ref.UID || checkpoint.Status.Digest != ref.Digest || (!readyForImport && !retiringTransfer) || checkpoint.Spec.WorkspaceRef.UID == record.Request.Key.WorkspaceUID || checkpoint.Status.ClassBinding == nil || *checkpoint.Status.ClassBinding != record.Request.Runtime.ClassBinding {
-				return fmt.Errorf("restoreFrom does not identify a Ready checkpoint at the exact UID, digest and class revision")
-			}
-			_, selected, err := d.readCatalogReference(ctx, checkpoint.Namespace, &index.Artifact)
-			if err != nil {
-				return err
-			}
-			artifact, reference = selected, &index.Artifact
-		}
-	}
-	workspace := &api.ExecutionWorkspace{}
-	if err := d.client.Get(ctx, clientKey(record.Request.Key), workspace); err != nil {
+	reference, artifact, err := d.restoreSource(ctx, record)
+	if err != nil {
 		return err
 	}
-	if workspace.UID != record.Request.Key.WorkspaceUID || artifact.SourceWorkspace.UID == workspace.UID || artifact.Digest != ref.Digest || artifact.ClassBinding != record.Request.Runtime.ClassBinding || artifact.ProviderBinding != workspace.Spec.ProviderBinding || artifact.Checkpoint.Atespace != record.Atespace || artifact.Placement != record.Placement || !compatibleRestore(artifact.TemplateSpec, record.TemplateSpec) {
+	workspace, err := kit.Workspace(ctx, d.Client, key)
+	if err != nil {
+		return err
+	}
+	if artifact.SourceWorkspace.UID == workspace.UID || artifact.Digest != ref.Digest || artifact.ClassBinding != record.Request.Runtime.ClassBinding || artifact.ProviderBinding != workspace.Spec.ProviderBinding || artifact.Checkpoint.Atespace != record.Atespace || artifact.Placement != record.Placement || !compatibleRestore(artifact.TemplateSpec, record.TemplateSpec) {
 		return fmt.Errorf("checkpoint restore changed source identity, namespace, class, provider, infrastructure or durable layout")
 	}
-	// The same data-only rule as a resume: only the operator pool's current,
-	// digest-pinned worker image may differ from the checkpoint's.
-	transition, err := dataResumeRuntimePool(artifact.RuntimePoolSpec, record.RuntimePoolSpec, metav1.Now())
+	transition, err := verifyRestoreInfrastructure(artifact, record)
 	if err != nil {
-		return fmt.Errorf("checkpoint restore changed worker infrastructure: %w", err)
-	}
-	switch {
-	case artifact.RuntimePoolOperatorLabels == nil && transition != nil:
-		// A catalog published before labels were recorded cannot prove its
-		// labels survived an image transition. Without one, it keeps the
-		// rule it was published under: an identical pool specification.
-		return fmt.Errorf("checkpoint restore onto a new worker image requires recorded operator worker pool labels")
-	case artifact.RuntimePoolOperatorLabels != nil && !maps.Equal(artifact.RuntimePoolOperatorLabels, operatorPoolLabels(record)):
-		return fmt.Errorf("checkpoint restore changed the operator worker pool labels")
-	}
-	if err := d.acquireCatalog(ctx, record.Request.Key.Namespace, reference, publicOwner, owner); err != nil {
 		return err
 	}
-	if err := d.verifyCheckpoint(ctx, &artifact.Checkpoint); err != nil {
+	if err := d.acquireCatalog(ctx, key.Namespace, reference, artifactOwner(checkpointOwnerKind, key.Namespace, ref.Name, ref.UID), workspaceArtifactOwner(key)); err != nil {
 		return err
 	}
-	if record.InheritedCatalog != nil {
-		if record.InheritedCheckpoint == nil || record.InheritedCheckpoint.Tag != artifact.Checkpoint.Tag || record.CreateTemplate != artifact.Checkpoint.Template {
+	checkpoint := &artifact.Checkpoint
+	if err := d.verifyCheckpoint(ctx, checkpoint); err != nil {
+		return err
+	}
+	if inherited := record.InheritedCheckpoint; record.InheritedCatalog != nil {
+		if inherited == nil || inherited.Tag != checkpoint.Tag || record.CreateTemplate != checkpoint.Template {
 			return sdk.ErrStaleIdentity
 		}
 		return nil
@@ -136,12 +74,93 @@ func (d *Lifecycle) importCheckpoint(ctx context.Context, cm *corev1.ConfigMap, 
 	if record.Template.CreateIssued || record.Actor.CreateIssued {
 		return fmt.Errorf("native restore lost import intent after materialization")
 	}
-	checkpoint := artifact.Checkpoint
-	record.InheritedCheckpoint = &checkpoint
-	record.InheritedCatalog = reference
-	record.CreateTemplate = checkpoint.Template
+	record.InheritedCheckpoint, record.InheritedCatalog, record.CreateTemplate = checkpoint, reference, checkpoint.Template
 	if record.WorkerImageProvenance, err = inheritWorkerImageProvenance(nil, transition); err != nil {
 		return err
 	}
-	return d.save(ctx, cm, record)
+	return d.Save(ctx, cm, record)
+}
+
+// verifyRestoreInfrastructure applies the same data-only rule as a resume:
+// only the operator pool's current, digest-pinned worker image may differ from
+// the checkpoint's.
+func verifyRestoreInfrastructure(artifact *checkpointArtifact, record *journalRecord) (*workerImageTransition, error) {
+	transition, err := dataResumeRuntimePool(artifact.RuntimePoolSpec, record.RuntimePoolSpec, metav1.Now())
+	recorded := artifact.RuntimePoolOperatorLabels
+	switch {
+	case err != nil:
+		return nil, fmt.Errorf("checkpoint restore changed worker infrastructure: %w", err)
+	case recorded == nil && transition != nil:
+		// A catalog published before labels were recorded cannot prove its
+		// labels survived an image transition. Without one, it keeps the
+		// rule it was published under: an identical pool specification.
+		return nil, fmt.Errorf("checkpoint restore onto a new worker image requires recorded operator worker pool labels")
+	case recorded != nil && !maps.Equal(recorded, operatorPoolLabels(record)):
+		return nil, fmt.Errorf("checkpoint restore changed the operator worker pool labels")
+	default:
+		return transition, nil
+	}
+}
+
+// restoreSource finds the artifact to import: the recorded one, one whose
+// ownership committed before the import journal write was lost, or the public
+// checkpoint's.
+func (d *Lifecycle) restoreSource(ctx context.Context, record *journalRecord) (*catalogReference, *checkpointArtifact, error) {
+	if record.InheritedCatalog != nil {
+		_, artifact, err := d.readCatalogReference(ctx, record.Request.Key.Namespace, record.InheritedCatalog)
+		return record.InheritedCatalog, artifact, err
+	}
+	reference, artifact, err := d.acquiredSource(ctx, record)
+	if err != nil || artifact != nil {
+		return reference, artifact, err
+	}
+	return d.publishedSource(ctx, record)
+}
+
+func (d *Lifecycle) acquiredSource(ctx context.Context, record *journalRecord) (reference *catalogReference, artifact *checkpointArtifact, err error) {
+	key, ref := record.Request.Key, record.Request.RestoreFrom
+	items, err := d.listCatalogs(ctx, key.Namespace)
+	if err != nil {
+		return nil, nil, err
+	}
+	for i := range items {
+		candidate, err := decodeCatalog(&items[i])
+		if err != nil {
+			return nil, nil, err
+		}
+		if _, exported := candidate.Owners[artifactOwner(checkpointOwnerKind, key.Namespace, ref.Name, ref.UID)]; !exported || candidate.Digest != ref.Digest || !candidate.Owners[workspaceArtifactOwner(key)] {
+			continue
+		}
+		if artifact != nil {
+			return nil, nil, fmt.Errorf("checkpoint import has ambiguous ownership")
+		}
+		reference, artifact = artifactReference(&items[i], candidate), candidate
+	}
+	return reference, artifact, nil
+}
+
+func (d *Lifecycle) publishedSource(ctx context.Context, record *journalRecord) (*catalogReference, *checkpointArtifact, error) {
+	key, ref := record.Request.Key, record.Request.RestoreFrom
+	checkpoint := &api.ExecutionWorkspaceCheckpoint{}
+	if err := d.Client.Get(ctx, types.NamespacedName{Namespace: key.Namespace, Name: ref.Name}, checkpoint); err != nil {
+		return nil, nil, err
+	}
+	cm, index, err := d.readExport(ctx, checkpoint)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := requireExportProtection(cm); err != nil {
+		return nil, nil, err
+	}
+	if index.AcquisitionIssued != nil && !*index.AcquisitionIssued {
+		return nil, nil, fmt.Errorf("checkpoint export never issued its retained-reference acquisition")
+	}
+	status, condition := checkpoint.Status, meta.FindStatusCondition(checkpoint.Status.Conditions, conditionReady)
+	importable := checkpoint.DeletionTimestamp == nil && !index.Retiring && status.Phase == phaseReady && condition != nil && condition.Status == metav1.ConditionTrue && condition.ObservedGeneration == checkpoint.Generation
+	transferring := checkpoint.DeletionTimestamp != nil && controllerutil.ContainsFinalizer(checkpoint, checkpointFinalizer) && status.Phase == phaseDeleting && index.allowsRetiringTransfer(record.Request)
+	if checkpoint.UID != ref.UID || status.Digest != ref.Digest || !importable && !transferring || checkpoint.Spec.WorkspaceRef.UID == key.WorkspaceUID || status.ClassBinding == nil || *status.ClassBinding != record.Request.Runtime.ClassBinding {
+		return nil, nil, fmt.Errorf("restoreFrom does not identify a Ready checkpoint at the exact UID, digest and class revision")
+	}
+	_, artifact, err := d.readCatalogReference(ctx, key.Namespace, &index.Artifact)
+	return &index.Artifact, artifact, err
 }

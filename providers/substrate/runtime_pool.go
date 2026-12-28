@@ -1,18 +1,21 @@
 package substrate
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
-	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
 	pb "github.com/orka-agents/orka-workspace/providers/substrate/nativepb"
 	sdk "github.com/orka-agents/orka-workspace/sdk"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -27,27 +30,88 @@ func poolObject() *unstructured.Unstructured {
 	return pool
 }
 
-// The source pool is operator infrastructure. Each request gets a separate
-// single-replica gVisor pool whose workers are born with unique labels and
-// sized so exactly one template-sized Actor fits. v1 workers report a large
-// Actor count, so capacity, not count, is what keeps the worker private. With
-// spares > 0 the request first selects an existing spare built by the same
-// copy logic (spare_workers.go); the claim itself happens later, after the
-// journal records it.
-func (d *Lifecycle) prepareRuntimePool(ctx context.Context, record *journalRecord, spares int, profileUID types.UID) error {
-	source := poolObject()
-	if err := d.client.Get(ctx, client.ObjectKey{Namespace: record.Placement.Namespace, Name: record.Placement.Name}, source); err != nil {
+func (d *Lifecycle) workerPools(ctx context.Context, options ...client.ListOption) ([]*unstructured.Unstructured, error) {
+	list := &unstructured.UnstructuredList{}
+	list.SetAPIVersion(workerPoolAPIVersion())
+	list.SetKind("WorkerPoolList")
+	if err := d.Client.List(ctx, list, options...); err != nil {
+		return nil, err
+	}
+	out := make([]*unstructured.Unstructured, len(list.Items))
+	for i := range list.Items {
+		out[i] = &list.Items[i]
+	}
+	return out, nil
+}
+
+// sandboxClass is one entry of a WorkerPool's spec.sandboxClasses.
+type sandboxClass struct {
+	Name      string            `json:"name"`
+	ConfigRef *sandboxConfigRef `json:"configRef,omitempty"`
+}
+
+type sandboxConfigRef struct {
+	Name string `json:"name"`
+}
+
+// sandboxClassStatus is what Agent Substrate resolved for one class.
+type sandboxClassStatus struct {
+	sandboxClass
+	PendingConfigRef *sandboxConfigRef  `json:"pendingConfigRef,omitempty"`
+	Conditions       []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// poolView is the part of a private pool every restore relies on.
+type poolView struct {
+	WorkerImage    string         `json:"workerImage"`
+	Replicas       int64          `json:"replicas"`
+	SandboxClasses []sandboxClass `json:"sandboxClasses"`
+	Template       struct {
+		Labels    map[string]string           `json:"labels"`
+		Resources corev1.ResourceRequirements `json:"resources"`
+	} `json:"template"`
+}
+
+// view decodes untyped object content into the fields this provider reads.
+func view(content, out any) error {
+	data, err := json.Marshal(content)
+	if err != nil {
 		return err
 	}
-	if source.GetUID() != record.Placement.UID || source.GetDeletionTimestamp() != nil {
+	return json.Unmarshal(data, out)
+}
+
+// editSpec changes a pool specification, leaving every other byte of its
+// canonical form unchanged.
+func editSpec(spec json.RawMessage, edit func(map[string]any) error) (json.RawMessage, error) {
+	var object map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(spec))
+	decoder.UseNumber()
+	if err := decoder.Decode(&object); err != nil {
+		return nil, fmt.Errorf("private worker specification is invalid")
+	}
+	if err := edit(object); err != nil {
+		return nil, err
+	}
+	return json.Marshal(object)
+}
+
+// prepareRuntimePool gives each request a separate single-replica gVisor pool
+// whose workers are born with unique labels and sized so exactly one
+// template-sized Actor fits. v1 workers report a large Actor count, so
+// capacity, not count, keeps the worker private. With spares > 0 the request
+// first selects an existing spare built by the same logic; the claim itself
+// happens later, after the journal records it.
+func (d *Lifecycle) prepareRuntimePool(ctx context.Context, record *journalRecord, source *unstructured.Unstructured, spares int, profileUID types.UID) error {
+	if source.GetDeletionTimestamp() != nil {
 		return sdk.ErrStaleIdentity
 	}
 	record.SourceSelector = maps.Clone(record.TemplateSpec.GetWorkerSelector().GetMatchLabels())
 	if err := checkSourceSelector(record.SourceSelector, source); err != nil {
 		return err
 	}
-	cpu, memory := expectedWorkerCapacity(record)
-	spec, err := buildPrivatePoolSpec(source, cpu, memory, workerLabels(record))
+	limits := record.TemplateSpec.GetResources().GetLimits()
+	spec, err := buildPrivatePoolSpec(source, limits, workerLabels(record))
 	if err != nil {
 		return err
 	}
@@ -56,7 +120,7 @@ func (d *Lifecycle) prepareRuntimePool(ctx context.Context, record *journalRecor
 		return err
 	}
 	if spares > 0 {
-		return d.selectSpare(ctx, record, profileUID)
+		return d.selectSpare(ctx, record, string(profileUID))
 	}
 	return nil
 }
@@ -65,22 +129,21 @@ func (d *Lifecycle) prepareRuntimePool(ctx context.Context, record *journalRecor
 // a reserved confinement label.
 func checkSourceSelector(selector map[string]string, source *unstructured.Unstructured) error {
 	for _, key := range []string{workerAllocationLabel, workerInstanceLabel, spareProfileLabel} {
-		if _, found := selector[key]; found {
-			return fmt.Errorf("operator native selector uses a reserved confinement label")
-		}
-		if _, found := source.GetLabels()[key]; found {
-			return fmt.Errorf("operator native pool uses a reserved confinement label")
+		_, selected := selector[key]
+		_, labeled := source.GetLabels()[key]
+		if selected || labeled {
+			return fmt.Errorf("operator native selector or pool uses a reserved confinement label")
 		}
 	}
 	return nil
 }
 
-// buildPrivatePoolSpec copies the operator pool's worker image, sandbox class with
-// its pinned SandboxConfig, and scheduling into a single-replica pool sized
-// for exactly one (cpu, memory) Actor, whose workers carry birth labels.
-// Per-instance pools and spares are both built here, so a spare differs from
-// the pool an allocation would create only in its birth label values.
-func buildPrivatePoolSpec(source *unstructured.Unstructured, cpu, memory int64, birth map[string]string) (json.RawMessage, error) {
+// buildPrivatePoolSpec copies the operator pool's worker image, sandbox class
+// with its pinned SandboxConfig, and scheduling into a single-replica pool
+// sized for exactly one Actor, whose workers carry birth labels. Per-instance
+// pools and spares are both built here, so a spare differs from the pool an
+// allocation would create only in its birth label values.
+func buildPrivatePoolSpec(source *unstructured.Unstructured, size *pb.Resources, birth map[string]string) (json.RawMessage, error) {
 	spec, found, err := unstructured.NestedMap(source.Object, "spec")
 	if err != nil || !found {
 		return nil, fmt.Errorf("operator WorkerPool has no usable immutable specification")
@@ -88,90 +151,75 @@ func buildPrivatePoolSpec(source *unstructured.Unstructured, cpu, memory int64, 
 	if image, _, _ := unstructured.NestedString(spec, "workerImage"); image == "" {
 		return nil, fmt.Errorf("operator WorkerPool has no worker image")
 	}
-	spec["replicas"] = int64(1)
 	if _, legacy := spec["sandboxClass"]; legacy {
 		return nil, fmt.Errorf("operator WorkerPool uses the removed v1alpha1 sandboxClass field")
 	}
-	classes, found, err := unstructured.NestedSlice(spec, "sandboxClasses")
-	if err != nil {
-		return nil, fmt.Errorf("operator WorkerPool sandbox classes are invalid")
-	}
-	if !found || len(classes) == 0 {
-		classes = []any{map[string]any{"name": gvisorSandboxClass}}
-	}
-	if len(classes) != 1 {
+	classes, _, err := unstructured.NestedSlice(spec, "sandboxClasses")
+	if err != nil || len(classes) > 1 {
 		return nil, fmt.Errorf("operator WorkerPool must use exactly one sandbox class, gVisor")
 	}
-	class, ok := classes[0].(map[string]any)
-	if !ok || class["name"] != gvisorSandboxClass {
+	class := map[string]any{"name": gvisorSandboxClass}
+	if len(classes) == 1 {
+		class, _ = classes[0].(map[string]any)
+	}
+	if class["name"] != gvisorSandboxClass {
 		return nil, fmt.Errorf("operator WorkerPool must use gVisor")
 	}
-	for key := range class {
-		if key != "name" && key != "configRef" {
-			return nil, fmt.Errorf("operator WorkerPool sandbox class has an unsupported field")
-		}
-	}
-	configRef, err := pinnedSandboxConfig(source, class)
+	config, err := pinnedSandboxConfig(source, class)
 	if err != nil {
 		return nil, err
 	}
-	classes = []any{map[string]any{"name": gvisorSandboxClass, "configRef": map[string]any{"name": configRef}}}
-	spec["sandboxClasses"] = classes
-	template, _, err := unstructured.NestedMap(spec, "template")
-	if err != nil {
-		return nil, err
-	}
-	if template == nil {
-		template = map[string]any{}
-	}
-	if _, set := template["resources"]; set {
-		return nil, fmt.Errorf("operator WorkerPool template resources are provider-owned; the private worker is sized for exactly one Actor")
-	}
-	// The worker reports its Pod limits, less the gVisor reservation, as
-	// capacity. Pin both so the template-sized Actor exactly fills it.
-	if cpu <= 0 || memory <= 0 {
+	if size.GetCpuMillicores() <= 0 || size.GetMemoryBytes() <= 0 {
 		return nil, fmt.Errorf("native template has no Actor size for its private worker")
 	}
-	quantities := map[string]any{
-		"cpu":    resource.NewMilliQuantity(cpu, resource.DecimalSI).String(),
-		"memory": resource.NewQuantity(memory+gvisorReservedMemoryBytes, resource.BinarySI).String(),
+	if _, set, _ := unstructured.NestedFieldNoCopy(spec, "template", "resources"); set {
+		return nil, fmt.Errorf("operator WorkerPool template resources are provider-owned; the private worker is sized for exactly one Actor")
 	}
-	template["resources"] = map[string]any{"limits": quantities, "requests": maps.Clone(quantities)}
-	podLabels, _, err := unstructured.NestedStringMap(template, "labels")
+	podLabels, _, err := unstructured.NestedStringMap(spec, "template", "labels")
 	if err != nil {
 		return nil, err
-	}
-	if podLabels == nil {
-		podLabels = map[string]string{}
 	}
 	for key, value := range birth {
 		if foreign := podLabels[key]; foreign != "" && foreign != value {
 			return nil, fmt.Errorf("operator worker template uses a reserved confinement label")
 		}
-		podLabels[key] = value
 	}
-	if err := unstructured.SetNestedStringMap(template, podLabels, "labels"); err != nil {
+	// The worker reports its Pod limits, less the gVisor reservation, as
+	// capacity. Pin both so the template-sized Actor exactly fills it.
+	quantities := map[string]any{
+		"cpu":    resource.NewMilliQuantity(size.GetCpuMillicores(), resource.DecimalSI).String(),
+		"memory": resource.NewQuantity(size.GetMemoryBytes()+gvisorReservedMemoryBytes, resource.BinarySI).String(),
+	}
+	spec["replicas"] = int64(1)
+	spec["sandboxClasses"] = []any{map[string]any{"name": gvisorSandboxClass, "configRef": map[string]any{"name": config}}}
+	if err := unstructured.SetNestedMap(spec, map[string]any{"limits": quantities, "requests": maps.Clone(quantities)}, "template", "resources"); err != nil {
 		return nil, err
 	}
-	spec["template"] = template
+	if err := setBirthLabels(spec, podLabels, birth); err != nil {
+		return nil, err
+	}
 	return json.Marshal(spec)
+}
+
+func setBirthLabels(spec map[string]any, podLabels, birth map[string]string) error {
+	merged := map[string]string{}
+	maps.Copy(merged, podLabels)
+	maps.Copy(merged, birth)
+	return unstructured.SetNestedStringMap(spec, merged, "template", "labels")
 }
 
 // bindPrivatePool names the record's private pool, its exact metadata labels
 // (the operator pool's own, ownership, and worker birth labels), and the
 // derived template's worker selector, from record.RuntimePoolSpec.
-func bindPrivatePool(record *journalRecord, name string, operatorLabels map[string]string) error {
-	record.RuntimePool = nativeReference{Name: name, Digest: digest(record.RuntimePoolSpec)}
-	record.RuntimePoolLabels = maps.Clone(operatorLabels)
-	if record.RuntimePoolLabels == nil {
-		record.RuntimePoolLabels = map[string]string{}
+func bindPrivatePool(record *journalRecord, name string, operatorLabels map[string]string) (err error) {
+	record.RuntimePool = nativeReference{Name: name, Digest: kit.Digest(record.RuntimePoolSpec)}
+	record.RuntimePoolLabels = map[string]string{}
+	for _, set := range []map[string]string{operatorLabels, labels(record), workerLabels(record)} {
+		maps.Copy(record.RuntimePoolLabels, set)
 	}
-	maps.Copy(record.RuntimePoolLabels, labels(record))
-	maps.Copy(record.RuntimePoolLabels, workerLabels(record))
 	selector := maps.Clone(record.SourceSelector)
 	maps.Copy(selector, workerLabels(record))
 	record.TemplateSpec.WorkerSelector = &pb.Selector{MatchLabels: selector}
-	var err error
 	record.Template.Digest, err = templateDigest(record.TemplateSpec)
 	return err
 }
@@ -184,79 +232,48 @@ func bindPrivatePool(record *journalRecord, name string, operatorLabels map[stri
 // keeps the last resolved configRef, which may be a removed default or a
 // deleting config.
 func pinnedSandboxConfig(source *unstructured.Unstructured, class map[string]any) (string, error) {
-	declared := ""
-	if raw, set := class["configRef"]; set {
-		ref, ok := raw.(map[string]any)
-		name, _ := ref["name"].(string)
-		if !ok || len(ref) != 1 || strings.TrimSpace(name) == "" || name != strings.TrimSpace(name) {
-			return "", fmt.Errorf("operator WorkerPool sandbox configRef must name exactly one SandboxConfig")
-		}
-		declared = name
-	}
-	statuses, _, err := unstructured.NestedSlice(source.Object, "status", "sandboxClasses")
+	data, err := json.Marshal(class)
 	if err != nil {
+		return "", err
+	}
+	declared := sandboxClass{}
+	if err := decodeStrict(data, &declared); err != nil || declared.ConfigRef != nil && (declared.ConfigRef.Name == "" || declared.ConfigRef.Name != strings.TrimSpace(declared.ConfigRef.Name)) {
+		return "", fmt.Errorf("operator WorkerPool sandbox configRef must name exactly one SandboxConfig")
+	}
+	var status struct {
+		SandboxClasses []sandboxClassStatus `json:"sandboxClasses"`
+	}
+	if err := view(source.Object["status"], &status); err != nil {
 		return "", fmt.Errorf("operator WorkerPool sandbox class status is invalid")
 	}
-	resolved := ""
-	for _, raw := range statuses {
-		status, ok := raw.(map[string]any)
-		if !ok || status["name"] != gvisorSandboxClass {
-			continue
-		}
-		if pending, set := status["pendingConfigRef"]; set && pending != nil {
-			return "", fmt.Errorf("operator WorkerPool sandbox config is switching; retry after it resolves")
-		}
-		if !sandboxClassResolved(status, source.GetGeneration()) {
-			return "", fmt.Errorf("operator WorkerPool has not resolved a SandboxConfig for gVisor")
-		}
-		resolved, _, _ = unstructured.NestedString(status, "configRef", "name")
-	}
-	switch {
-	case resolved == "":
+	at := slices.IndexFunc(status.SandboxClasses, func(entry sandboxClassStatus) bool { return entry.Name == gvisorSandboxClass })
+	if at < 0 {
 		return "", fmt.Errorf("operator WorkerPool has not resolved a SandboxConfig for gVisor")
-	case declared != "" && declared != resolved:
+	}
+	entry := status.SandboxClasses[at]
+	condition := apimeta.FindStatusCondition(entry.Conditions, "Resolved")
+	switch {
+	case entry.PendingConfigRef != nil:
+		return "", fmt.Errorf("operator WorkerPool sandbox config is switching; retry after it resolves")
+	case condition == nil || condition.Status != metav1.ConditionTrue || condition.ObservedGeneration != source.GetGeneration() || entry.ConfigRef == nil || entry.ConfigRef.Name == "":
+		return "", fmt.Errorf("operator WorkerPool has not resolved a SandboxConfig for gVisor")
+	case declared.ConfigRef != nil && *declared.ConfigRef != *entry.ConfigRef:
 		return "", fmt.Errorf("operator WorkerPool sandbox config is switching; retry after it resolves")
 	default:
-		return resolved, nil
+		return entry.ConfigRef.Name, nil
 	}
 }
 
-// sandboxClassResolved reports a True Resolved condition observed at the
-// operator pool's current generation.
-func sandboxClassResolved(status map[string]any, generation int64) bool {
-	conditions, _, err := unstructured.NestedSlice(status, "conditions")
-	if err != nil {
-		return false
-	}
-	for _, raw := range conditions {
-		condition, ok := raw.(map[string]any)
-		if !ok || condition["type"] != "Resolved" {
-			continue
-		}
-		observed, _, err := unstructured.NestedInt64(condition, "observedGeneration")
-		return err == nil && condition["status"] == string(metav1.ConditionTrue) && observed == generation
-	}
-	return false
+func poolSpecDigest(pool *unstructured.Unstructured) (string, bool) {
+	spec, found := pool.Object["spec"]
+	data, err := json.Marshal(spec)
+	return kit.Digest(data), found && err == nil
 }
 
 func runtimePoolMatches(pool *unstructured.Unstructured, record *journalRecord) bool {
-	spec, found, err := unstructured.NestedMap(pool.Object, "spec")
-	if err != nil || !found {
-		return false
-	}
-	data, err := json.Marshal(spec)
-	return err == nil && digest(data) == record.RuntimePool.Digest &&
-		reflect.DeepEqual(pool.GetLabels(), record.RuntimePoolLabels) &&
-		reflect.DeepEqual(pool.GetOwnerReferences(), []metav1.OwnerReference{anchorOwner(record)})
-}
-
-// Instance labels rotate on cold boot. Every inherited worker setting remains
-// frozen, including image, native isolation, scheduling, resources and labels
-// supplied by the operator. Missing provenance fails closed.
-func compatibleRuntimePool(previous, next json.RawMessage) bool {
-	previousDigest, previousErr := runtimePoolRestoreDigest(previous, false)
-	nextDigest, nextErr := runtimePoolRestoreDigest(next, false)
-	return previousErr == nil && nextErr == nil && previousDigest == nextDigest
+	hash, ok := poolSpecDigest(pool)
+	return ok && hash == record.RuntimePool.Digest && maps.Equal(pool.GetLabels(), record.RuntimePoolLabels) &&
+		apiequality.Semantic.DeepEqual(pool.GetOwnerReferences(), []metav1.OwnerReference{anchorOwner(record)})
 }
 
 // workerImageTransition is journal provenance for a data-only resume or
@@ -275,6 +292,18 @@ const maxWorkerImageTransitions = 16
 
 var digestPinnedImage = regexp.MustCompile(`^[^@\s]+@sha256:[0-9a-f]{64}$`)
 
+// compatibleRuntimePool ignores only instance labels, which rotate on every
+// cold boot. Missing provenance fails closed.
+func compatibleRuntimePool(previous, next json.RawMessage) bool {
+	return sameRestoreDigest(previous, next, false)
+}
+
+func sameRestoreDigest(previous, next json.RawMessage, ignoreImage bool) bool {
+	a, errA := runtimePoolRestoreDigest(previous, ignoreImage)
+	b, errB := runtimePoolRestoreDigest(next, ignoreImage)
+	return errA == nil && errB == nil && a == b
+}
+
 // dataResumeRuntimePool decides whether retained VOLUMES data may cold boot on
 // the operator pool's current specification. Agent Substrate upgrades roll
 // WorkerPools to a new worker image, and an API server must never be newer
@@ -288,21 +317,17 @@ func dataResumeRuntimePool(previous, next json.RawMessage, now metav1.Time) (*wo
 	if compatibleRuntimePool(previous, next) {
 		return nil, nil
 	}
-	previousDigest, previousErr := runtimePoolRestoreDigest(previous, true)
-	nextDigest, nextErr := runtimePoolRestoreDigest(next, true)
-	if previousErr != nil || nextErr != nil || previousDigest != nextDigest {
+	if !sameRestoreDigest(previous, next, true) {
 		return nil, fmt.Errorf("native resume changed immutable worker infrastructure")
 	}
-	var before, after map[string]any
+	var before, after poolView
 	if json.Unmarshal(previous, &before) != nil || json.Unmarshal(next, &after) != nil {
 		return nil, fmt.Errorf("private worker infrastructure provenance is invalid")
 	}
-	from, _, _ := unstructured.NestedString(before, "workerImage")
-	to, _, _ := unstructured.NestedString(after, "workerImage")
-	if !digestPinnedImage.MatchString(to) {
+	if !digestPinnedImage.MatchString(after.WorkerImage) {
 		return nil, fmt.Errorf("native resume onto a new worker image requires the operator pool's current image pinned by digest")
 	}
-	return &workerImageTransition{From: from, To: to, PreviousRuntimePoolDigest: digest(previous), ObservedAt: now}, nil
+	return &workerImageTransition{From: before.WorkerImage, To: after.WorkerImage, PreviousRuntimePoolDigest: kit.Digest(previous), ObservedAt: now}, nil
 }
 
 // inheritWorkerImageProvenance carries a lineage's image transitions forward
@@ -321,258 +346,234 @@ func inheritWorkerImageProvenance(previous []workerImageTransition, transition *
 // operatorPoolLabels returns the operator's own WorkerPool labels, without
 // the provider's per-allocation ownership and confinement labels.
 func operatorPoolLabels(record *journalRecord) map[string]string {
+	owned, birth := labels(record), workerLabels(record)
 	out := maps.Clone(record.RuntimePoolLabels)
-	for key := range labels(record) {
-		delete(out, key)
-	}
-	for key := range workerLabels(record) {
-		delete(out, key)
-	}
+	maps.DeleteFunc(out, func(key, _ string) bool { return owned[key] != "" || birth[key] != "" })
 	return out
 }
 
-func runtimePoolRestoreDigest(data json.RawMessage, ignoreImage bool) (string, error) {
-	var spec map[string]any
-	if len(data) == 0 || json.Unmarshal(data, &spec) != nil {
-		return "", fmt.Errorf("private worker infrastructure provenance is missing")
+// runtimePoolRestoreDigest identifies the worker infrastructure retained data
+// depends on, without birth labels and optionally without the image.
+func runtimePoolRestoreDigest(spec json.RawMessage, ignoreImage bool) (string, error) {
+	var pool poolView
+	if err := json.Unmarshal(spec, &pool); err != nil {
+		return "", fmt.Errorf("private worker infrastructure provenance is invalid: %w", err)
 	}
-	image, _, err := unstructured.NestedString(spec, "workerImage")
-	classes, _, classErr := unstructured.NestedSlice(spec, "sandboxClasses")
-	if err != nil || classErr != nil || image == "" || spec["replicas"] != float64(1) || len(classes) != 1 {
-		return "", fmt.Errorf("private worker infrastructure provenance is invalid")
+	podLabels, limits := pool.Template.Labels, pool.Template.Resources.Limits
+	if pool.WorkerImage == "" || pool.Replicas != 1 || len(pool.SandboxClasses) != 1 || pool.SandboxClasses[0].Name != gvisorSandboxClass ||
+		limits.Cpu().IsZero() || limits.Memory().IsZero() || podLabels[workerAllocationLabel] == "" || podLabels[workerInstanceLabel] == "" {
+		return "", fmt.Errorf("private worker infrastructure provenance is incomplete")
 	}
-	if class, ok := classes[0].(map[string]any); !ok || class["name"] != gvisorSandboxClass {
-		return "", fmt.Errorf("private worker infrastructure must use gVisor")
+	canonical, err := editSpec(spec, func(object map[string]any) error {
+		if ignoreImage {
+			delete(object, "workerImage")
+		}
+		delete(podLabels, workerAllocationLabel)
+		delete(podLabels, workerInstanceLabel)
+		return unstructured.SetNestedStringMap(object, podLabels, "template", "labels")
+	})
+	return kit.Digest(canonical), err
+}
+
+func newWorkerPool(namespace, name string, poolLabels map[string]string, spec json.RawMessage) (*unstructured.Unstructured, error) {
+	var object map[string]any
+	if err := json.Unmarshal(spec, &object); err != nil {
+		return nil, err
 	}
-	if ignoreImage {
-		delete(spec, "workerImage")
+	pool := poolObject()
+	pool.SetNamespace(namespace)
+	pool.SetName(name)
+	pool.SetLabels(poolLabels)
+	pool.Object["spec"] = object
+	return pool, nil
+}
+
+func poolKey(record *journalRecord) client.ObjectKey {
+	return client.ObjectKey{Namespace: record.Placement.Namespace, Name: record.RuntimePool.Name}
+}
+
+// runtimePool reads the record's exact private pool, nil when it is absent.
+func (d *Lifecycle) runtimePool(ctx context.Context, record *journalRecord) (*unstructured.Unstructured, error) {
+	pool := poolObject()
+	if found, err := kit.Find(ctx, d.Client, poolKey(record), pool); !found {
+		return nil, err
 	}
-	if limits, _, err := unstructured.NestedStringMap(spec, "template", "resources", "limits"); err != nil || limits["cpu"] == "" || limits["memory"] == "" {
-		return "", fmt.Errorf("private worker infrastructure has no single-Actor size")
+	if !record.RuntimePool.admits(string(pool.GetUID())) || !runtimePoolMatches(pool, record) {
+		return nil, sdk.ErrStaleIdentity
 	}
-	labels, found, err := unstructured.NestedStringMap(spec, "template", "labels")
-	if err != nil || !found || labels[workerAllocationLabel] == "" || labels[workerInstanceLabel] == "" {
-		return "", fmt.Errorf("private worker infrastructure has no birth labels")
-	}
-	delete(labels, workerAllocationLabel)
-	delete(labels, workerInstanceLabel)
-	if err := unstructured.SetNestedStringMap(spec, labels, "template", "labels"); err != nil {
-		return "", err
-	}
-	canonical, err := json.Marshal(spec)
-	if err != nil {
-		return "", err
-	}
-	return digest(canonical), nil
+	return pool, nil
 }
 
 func (d *Lifecycle) ensureRuntimePool(ctx context.Context, cm *corev1.ConfigMap, record *journalRecord) error {
-	if record.RuntimePool.Name == "" || len(record.RuntimePoolSpec) == 0 || len(record.SourceSelector) == 0 || record.RuntimePoolDeleting {
+	spare := record.SpareWorker
+	if record.RuntimePool.Name == "" || len(record.RuntimePoolSpec) == 0 || len(record.SourceSelector) == 0 || record.RuntimePoolDeleting || spare != nil && spare.Released {
 		return sdk.ErrStaleIdentity
 	}
-	if record.SpareWorker != nil {
-		if record.SpareWorker.Released {
-			return sdk.ErrStaleIdentity
-		}
-		return d.ensureSpareRuntimePool(ctx, cm, record)
+	if spare != nil && record.RuntimePool.UID == "" {
+		return d.claimSelectedSpare(ctx, cm, record)
 	}
-	pool := poolObject()
-	key := client.ObjectKey{Namespace: record.Placement.Namespace, Name: record.RuntimePool.Name}
-	err := d.client.Get(ctx, key, pool)
-	if apierrors.IsNotFound(err) {
+	pool, err := d.runtimePool(ctx, record)
+	if err != nil {
+		return err
+	}
+	if pool == nil {
 		if record.RuntimePool.UID != "" {
 			return sdk.ErrStaleIdentity
 		}
-		if !record.RuntimePool.CreateIssued {
-			record.RuntimePool.CreateIssued = true
-			if err := d.save(ctx, cm, record); err != nil {
-				return err
+		if err := d.markIssued(ctx, cm, record, &record.RuntimePool); err != nil {
+			return err
+		}
+		if pool, err = newWorkerPool(record.Placement.Namespace, record.RuntimePool.Name, record.RuntimePoolLabels, record.RuntimePoolSpec); err != nil {
+			return err
+		}
+		pool.SetOwnerReferences([]metav1.OwnerReference{anchorOwner(record)})
+		if err := d.Client.Create(ctx, pool); err != nil {
+			return err
+		}
+	}
+	return d.bindRuntimePool(ctx, cm, record, pool)
+}
+
+func (d *Lifecycle) bindRuntimePool(ctx context.Context, cm *corev1.ConfigMap, record *journalRecord, pool *unstructured.Unstructured) error {
+	if pool.GetUID() == "" || pool.GetDeletionTimestamp() != nil || !runtimePoolMatches(pool, record) {
+		return sdk.ErrStaleIdentity
+	}
+	if record.RuntimePool.UID != "" {
+		return nil
+	}
+	record.RuntimePool.UID = string(pool.GetUID())
+	stamp(&record.Timing.WorkerPoolCreatedAt)
+	return d.Save(ctx, cm, record)
+}
+
+// namespaceWorkers lists native Workers once and groups those in a namespace
+// by WorkerPool.
+func (d *Lifecycle) namespaceWorkers(ctx context.Context, namespace string) (map[string][]*pb.Worker, error) {
+	out := map[string][]*pb.Worker{}
+	return out, pages(func(options *pb.ListOptions) (string, error) {
+		page, err := d.control.ListWorkers(ctx, &pb.ListWorkersRequest{Options: options})
+		for _, worker := range page.GetWorkers() {
+			if worker.GetWorkerNamespace() == namespace {
+				out[worker.GetWorkerPool()] = append(out[worker.GetWorkerPool()], worker)
 			}
 		}
-		pool.SetNamespace(key.Namespace)
-		pool.SetName(key.Name)
-		pool.SetLabels(record.RuntimePoolLabels)
-		pool.SetOwnerReferences([]metav1.OwnerReference{anchorOwner(record)})
-		var spec map[string]any
-		if err := json.Unmarshal(record.RuntimePoolSpec, &spec); err != nil {
-			return err
-		}
-		pool.Object["spec"] = spec
-		if err := d.client.Create(ctx, pool); err != nil {
-			return err
-		}
-	} else if err != nil {
-		return err
-	}
-	if pool.GetUID() == "" || pool.GetDeletionTimestamp() != nil || record.RuntimePool.UID != "" && string(pool.GetUID()) != record.RuntimePool.UID || !runtimePoolMatches(pool, record) {
-		return sdk.ErrStaleIdentity
-	}
-	if record.RuntimePool.UID == "" {
-		record.RuntimePool.UID = string(pool.GetUID())
-		stamp(&record.Timing.WorkerPoolCreatedAt)
-		return d.save(ctx, cm, record)
-	}
-	return nil
+		return page.GetNextPageToken(), err
+	})
 }
 
-func (d *Lifecycle) verifyRuntimePool(ctx context.Context, record *journalRecord) error {
-	return d.verifyPrivateRuntimePool(ctx, record)
-}
-
-// verifyRuntimePoolWith is verifyRuntimePool against the journal this pass
-// already read.
-func (d *Lifecycle) verifyRuntimePoolWith(ctx context.Context, _ *corev1.ConfigMap, record *journalRecord) error {
-	return d.verifyPrivateRuntimePool(ctx, record)
-}
-
-func (d *Lifecycle) verifyPrivateRuntimePool(ctx context.Context, record *journalRecord) error {
-	pool := poolObject()
-	if err := d.client.Get(ctx, client.ObjectKey{Namespace: record.Placement.Namespace, Name: record.RuntimePool.Name}, pool); err != nil {
-		return err
-	}
-	if record.RuntimePool.UID == "" || string(pool.GetUID()) != record.RuntimePool.UID || pool.GetDeletionTimestamp() != nil || record.RuntimePoolDeleting || !runtimePoolMatches(pool, record) {
-		return sdk.ErrStaleIdentity
-	}
-	return nil
-}
-
-// Labels and size exist before this worker is eligible to execute. Pin the
-// exact ready, empty, single-Actor worker and its process epoch before issuing
-// the one-time native Resume.
 // privatePoolWorker returns the private pool's only Worker, nil when it has
 // none, and an error when it has more than one.
 func (d *Lifecycle) privatePoolWorker(ctx context.Context, record *journalRecord) (*pb.Worker, error) {
 	workers, err := d.namespaceWorkers(ctx, record.Placement.Namespace)
-	if err != nil {
+	selected := workers[record.RuntimePool.Name]
+	if err != nil || len(selected) == 0 {
 		return nil, err
 	}
-	switch selected := workers[record.RuntimePool.Name]; len(selected) {
-	case 0:
-		return nil, nil
-	case 1:
-		return selected[0], nil
-	default:
+	if len(selected) != 1 {
 		return nil, fmt.Errorf("private native pool has multiple workers")
 	}
+	return selected[0], nil
 }
 
-func (d *Lifecycle) prepareWorker(ctx context.Context, cm *corev1.ConfigMap, record *journalRecord) (bool, error) {
+// prepareWorker pins the exact ready, empty, single-Actor worker and its
+// process epoch before the one native Resume. Labels and size exist before
+// this worker is eligible to execute.
+func (d *Lifecycle) prepareWorker(ctx context.Context, cm *corev1.ConfigMap, record *journalRecord) error {
 	// Registered before any read below, so an event on this pool while they
 	// run wakes the workspace again.
 	d.awaitWorker(record)
-	if err := d.verifyInfrastructureReadOnly(ctx, record); err != nil {
-		return false, err
+	if err := d.verifyInfrastructure(ctx, cm, record); err != nil {
+		return err
 	}
-	selected, err := d.privatePoolWorker(ctx, record)
+	worker, err := d.privatePoolWorker(ctx, record)
 	if err != nil {
-		return false, err
+		return err
 	}
-	if selected == nil {
-		return false, nil
+	if worker == nil {
+		return kit.ErrPending
 	}
-	allocated := selected.GetStatus().GetAllocated()
-	if selected.GetStatus().GetState() == pb.WorkerState_WORKER_STATE_UNAVAILABLE || len(selected.GetStatus().GetSandboxClasses()) == 0 || selected.GetStatus().GetRegisteredEpoch() <= 0 {
+	state := worker.GetStatus()
+	if state.GetState() == pb.WorkerState_WORKER_STATE_UNAVAILABLE || len(state.GetSandboxClasses()) == 0 || state.GetRegisteredEpoch() <= 0 {
 		// Registration and readiness are still in progress.
-		d.noteNativeLag(ctx, selected)
-		return false, nil
+		d.noteNativeLag(ctx, worker)
+		return kit.ErrPending
 	}
-	if selected.GetMetadata().GetUid() == "" || selected.GetStatus().GetState() != pb.WorkerState_WORKER_STATE_ACTIVE || allocated.GetActors() != 0 || allocated.GetCpuMillicores() != 0 || allocated.GetMemoryBytes() != 0 {
-		return false, fmt.Errorf("private native worker must be active and empty")
+	if !vacant(worker) {
+		return fmt.Errorf("private native worker must be active and empty")
 	}
-	if err := verifySingleActorWorker(record, selected); err != nil {
-		return false, err
+	if err := verifySingleActorWorker(record, worker); err != nil {
+		return err
+	}
+	if spareWorkerLabelsPending(record, worker) {
+		// The claimed WorkerPool already carries the labels; only their native
+		// copy onto the Worker is outstanding.
+		d.noteNativeLag(ctx, worker)
+		return kit.ErrPending
 	}
 	for key, value := range record.TemplateSpec.GetWorkerSelector().GetMatchLabels() {
-		if selected.GetLabels()[key] != value {
-			if spareWorkerLabelsPending(record, selected) {
-				// The claimed WorkerPool already carries the labels; only
-				// their native copy onto the Worker is outstanding.
-				d.noteNativeLag(ctx, selected)
-				return false, nil
-			}
-			return false, sdk.ErrStaleIdentity
+		if worker.GetLabels()[key] != value {
+			return sdk.ErrStaleIdentity
 		}
 	}
-	if err := d.verifyWorkerExclusive(ctx, record, selected.GetMetadata().GetName(), false); err != nil {
-		return false, err
+	fence := newFence(record, placementOf(worker), worker.GetMetadata().GetUid(), state.GetRegisteredEpoch())
+	if err := d.verifyWorkerExclusive(ctx, record, fence.Name, false); err != nil {
+		return err
 	}
-	pod := &corev1.Pod{}
-	if err := d.client.Get(ctx, types.NamespacedName{Namespace: selected.WorkerNamespace, Name: selected.WorkerPod}, pod); err != nil {
-		return false, err
+	pod, err := d.workerPod(ctx, fence.placement, workerLabels(record), true)
+	if err != nil {
+		return err
 	}
-	fence := &workerFence{Name: selected.Metadata.Name, UID: selected.Metadata.Uid, Namespace: selected.WorkerNamespace, Pool: selected.WorkerPool, Pod: selected.WorkerPod, PodUID: selected.WorkerPodUid, AllocationID: record.Observation.Identity.AllocationID, InstanceID: record.Observation.Identity.InstanceID, Epoch: selected.GetStatus().GetRegisteredEpoch()}
-	if string(pod.UID) != fence.PodUID || pod.DeletionTimestamp != nil || pod.Labels[workerPoolLabel] != fence.Pool {
-		return false, sdk.ErrStaleIdentity
+	if pod == nil || pod.DeletionTimestamp != nil || record.Worker != nil && *record.Worker != *fence {
+		return sdk.ErrStaleIdentity
 	}
-	for key, value := range workerLabels(record) {
-		if pod.Labels[key] != value {
-			return false, sdk.ErrStaleIdentity
-		}
+	if record.Worker != nil {
+		return nil
 	}
-	if record.Worker != nil && *record.Worker != *fence {
-		return false, sdk.ErrStaleIdentity
-	}
-	if record.Worker == nil {
-		record.Worker = fence
-		stamp(&record.Timing.WorkerActiveAt)
-		if err := d.save(ctx, cm, record); err != nil {
-			return false, err
-		}
-	}
-	return true, nil
+	record.Worker = fence
+	stamp(&record.Timing.WorkerActiveAt)
+	return d.Save(ctx, cm, record)
 }
 
-func (d *Lifecycle) deleteRuntimePool(ctx context.Context, cm *corev1.ConfigMap, record *journalRecord) (bool, error) {
-	switch spare := record.SpareWorker; {
-	case spare == nil:
-		if !record.RuntimePool.CreateIssued {
-			return true, nil
-		}
-	case record.RuntimePool.UID == "":
-		// An unbound claim: only this record's own marker makes the spare
-		// its pool. Otherwise nothing of this record's exists to delete.
-		if spare.Released || !spare.ClaimIssued {
-			return true, nil
-		}
-		bound, err := d.bindRetiringSpare(ctx, cm, record)
-		if err != nil || !bound {
-			return err == nil, err
+// deleteRuntimePool deletes only the record's own pool and waits for its
+// absence.
+func (d *Lifecycle) deleteRuntimePool(ctx context.Context, cm *corev1.ConfigMap, record *journalRecord) error {
+	if record.RuntimePool.UID == "" {
+		if spare := record.SpareWorker; spare != nil {
+			// An unbound claim: only this record's own marker makes the spare
+			// its pool. Otherwise nothing of this record's exists to delete.
+			if spare.Released || !spare.ClaimIssued {
+				return nil
+			}
+			if bound, err := d.bindRetiringSpare(ctx, cm, record); err != nil || !bound {
+				return err
+			}
+		} else if !record.RuntimePool.CreateIssued {
+			return nil
 		}
 	}
-	pool := poolObject()
-	err := d.client.Get(ctx, client.ObjectKey{Namespace: record.Placement.Namespace, Name: record.RuntimePool.Name}, pool)
-	if apierrors.IsNotFound(err) {
-		if record.RuntimePool.UID == "" {
-			return false, fmt.Errorf("private WorkerPool creation outcome is unresolved")
-		}
-		return true, nil
-	}
+	pool, err := d.runtimePool(ctx, record)
 	if err != nil {
-		return false, err
+		return err
 	}
-	if pool.GetUID() == "" || record.RuntimePool.UID != "" && string(pool.GetUID()) != record.RuntimePool.UID || !runtimePoolMatches(pool, record) {
-		return false, sdk.ErrStaleIdentity
+	if pool == nil {
+		if record.RuntimePool.UID == "" {
+			return fmt.Errorf("private WorkerPool creation outcome is unresolved")
+		}
+		return nil
 	}
 	// A create response or UID save can be lost before cancellation switches
-	// the journal out of ensure. Recover only the exact frozen pool, without
-	// issuing another create, and persist its lifetime before deletion.
-	if record.RuntimePool.UID == "" {
-		record.RuntimePool.UID = string(pool.GetUID())
-		if err := d.save(ctx, cm, record); err != nil {
-			return false, err
-		}
-	}
-	if !record.RuntimePoolDeleting {
-		record.RuntimePoolDeleting = true
-		if err := d.save(ctx, cm, record); err != nil {
-			return false, err
+	// the journal out of ensure. Persist the exact lifetime before deletion.
+	uid := pool.GetUID()
+	if record.RuntimePool.UID == "" || !record.RuntimePoolDeleting {
+		record.RuntimePool.UID, record.RuntimePoolDeleting = string(uid), true
+		if err := d.Save(ctx, cm, record); err != nil {
+			return err
 		}
 	}
 	if pool.GetDeletionTimestamp() == nil {
-		uid := pool.GetUID()
-		if err := d.client.Delete(ctx, pool, client.Preconditions{UID: &uid}, client.PropagationPolicy(metav1.DeletePropagationForeground)); err != nil && !apierrors.IsNotFound(err) {
-			return false, err
+		if err := client.IgnoreNotFound(d.Client.Delete(ctx, pool, client.Preconditions{UID: &uid}, client.PropagationPolicy(metav1.DeletePropagationForeground))); err != nil {
+			return err
 		}
 	}
-	return false, nil
+	return kit.ErrPending
 }

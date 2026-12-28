@@ -1,14 +1,17 @@
 package substrate
 
 import (
+	"cmp"
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
 	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
 	pb "github.com/orka-agents/orka-workspace/providers/substrate/nativepb"
 	sdk "github.com/orka-agents/orka-workspace/sdk"
 	corev1 "k8s.io/api/core/v1"
@@ -25,6 +28,33 @@ import (
 
 const checkpointFinalizer = ControllerName + "/checkpoint-reference"
 
+// Published checkpoint phases.
+const (
+	phasePending  = "Pending"
+	phaseReady    = "Ready"
+	phaseFailed   = "Failed"
+	phaseDeleting = "Deleting"
+)
+
+const (
+	reasonReferenceReleased = "ReferenceReleased"
+	conditionReady          = "Ready"
+)
+
+// Watch requests for provider ConfigMaps share the checkpoint queue under
+// these name prefixes, which no Kubernetes object name can contain.
+const (
+	catalogRequest = "catalog/"
+	exportRequest  = "export/"
+)
+
+const (
+	checkpointRecheck  = 30 * time.Second
+	checkpointProgress = time.Second
+	checkpointAdvance  = time.Millisecond
+)
+
+// CheckpointReconciler exports retained data independently of its source.
 type CheckpointReconciler struct {
 	client.Client
 	Control pb.ControlClient
@@ -33,7 +63,7 @@ type CheckpointReconciler struct {
 
 func (d *Lifecycle) readExport(ctx context.Context, checkpoint *api.ExecutionWorkspaceCheckpoint) (*corev1.ConfigMap, *checkpointExport, error) {
 	cm := &corev1.ConfigMap{}
-	if err := d.client.Get(ctx, exportKey(checkpoint.Namespace, checkpoint.UID), cm); err != nil {
+	if err := d.Client.Get(ctx, exportKey(checkpoint.Namespace, checkpoint.UID), cm); err != nil {
 		return nil, nil, err
 	}
 	index, err := exportRecord(cm)
@@ -46,243 +76,233 @@ func (d *Lifecycle) readExport(ctx context.Context, checkpoint *api.ExecutionWor
 	return cm, index, nil
 }
 
+// Reconcile advances one checkpoint, export index or data catalog.
 func (r *CheckpointReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	d := New(r.Client, r.Control, r.Config)
-	if name, ok := strings.CutPrefix(req.Name, "catalog/"); ok {
-		return r.reconcileCatalog(ctx, d, types.NamespacedName{Namespace: req.Namespace, Name: name})
+	var result ctrl.Result
+	var err error
+	if name, ok := strings.CutPrefix(req.Name, catalogRequest); ok {
+		result, err = r.reconcileCatalog(ctx, d, types.NamespacedName{Namespace: req.Namespace, Name: name})
+	} else if name, ok := strings.CutPrefix(req.Name, exportRequest); ok {
+		result, err = r.reconcileExport(ctx, d, types.NamespacedName{Namespace: req.Namespace, Name: name})
+	} else {
+		result, err = r.reconcileCheckpoint(ctx, d, req.NamespacedName)
 	}
-	if name, ok := strings.CutPrefix(req.Name, "export/"); ok {
-		return r.reconcileExport(ctx, d, types.NamespacedName{Namespace: req.Namespace, Name: name})
+	switch {
+	case errors.Is(err, errAdvance):
+		return ctrl.Result{RequeueAfter: checkpointAdvance}, nil
+	case errors.Is(err, kit.ErrPending):
+		return ctrl.Result{RequeueAfter: checkpointProgress}, nil
+	default:
+		return result, err
 	}
+}
+
+func (r *CheckpointReconciler) reconcileCheckpoint(ctx context.Context, d *Lifecycle, key types.NamespacedName) (ctrl.Result, error) {
 	checkpoint := &api.ExecutionWorkspaceCheckpoint{}
-	if err := r.Get(ctx, req.NamespacedName, checkpoint); err != nil {
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+	if found, err := kit.Find(ctx, r, key, checkpoint); !found {
+		return ctrl.Result{}, err
 	}
-	indexCM, index, err := d.readExport(ctx, checkpoint)
-	if err != nil && !apierrors.IsNotFound(err) {
+	cm, index, err := d.readExport(ctx, checkpoint)
+	if client.IgnoreNotFound(err) != nil {
 		return ctrl.Result{}, err
 	}
 	if index != nil {
-		if changed, err := d.protectExport(ctx, indexCM); changed || err != nil {
-			return ctrl.Result{RequeueAfter: time.Millisecond}, err
-		}
-		if (indexCM.Annotations[exportReleasedAnnotation] != "" || index.Retiring) && checkpoint.DeletionTimestamp.IsZero() {
-			return ctrl.Result{}, fmt.Errorf("released checkpoint export cannot publish or acquire retained data")
+		if err := d.protectExport(ctx, cm); err != nil {
+			return ctrl.Result{}, err
 		}
 	}
-	if checkpoint.DeletionTimestamp != nil {
-		if !controllerutil.ContainsFinalizer(checkpoint, checkpointFinalizer) {
-			if index != nil {
-				return r.reconcileExport(ctx, d, client.ObjectKeyFromObject(indexCM))
-			}
-			return ctrl.Result{}, nil
-		}
-		if index == nil && checkpoint.Status.Digest != "" && !checkpointReleaseAccepted(checkpoint) {
-			return ctrl.Result{}, fmt.Errorf("checkpoint export catalog disappeared; cleanup is closed")
-		}
-		if index != nil {
-			if indexCM.Annotations[exportReleasedAnnotation] != "" {
-				if err := r.releaseExport(ctx, indexCM); err != nil {
-					return ctrl.Result{}, err
-				}
-				controllerutil.RemoveFinalizer(checkpoint, checkpointFinalizer)
-				return ctrl.Result{}, r.Update(ctx, checkpoint)
-			}
-			if checkpoint.Status.Phase != "Deleting" {
-				return r.phase(ctx, checkpoint, "Deleting", "TransferringReferences", "closed new restore admission before freezing previously published workspace references")
-			}
-			neverAcquired, err := d.exportNeverAcquired(ctx, indexCM, index)
-			if err != nil {
-				return ctrl.Result{}, err
-			}
-			if neverAcquired {
-				if !index.Retiring {
-					index.Retiring = true
-					return ctrl.Result{RequeueAfter: time.Millisecond}, d.saveExport(ctx, indexCM, index)
-				}
-				if !checkpointReleaseAccepted(checkpoint) {
-					return r.phase(ctx, checkpoint, "Deleting", "ReferenceReleased", "released only the exact export metadata; no retained-reference acquisition was ever issued")
-				}
-				return ctrl.Result{RequeueAfter: time.Millisecond}, r.releaseExport(ctx, indexCM)
-			}
-			if !index.Retiring {
-				return ctrl.Result{RequeueAfter: time.Millisecond}, d.freezeExportTransfers(ctx, indexCM, index)
-			}
-			transferred, err := d.checkpointTransfersComplete(ctx, checkpoint, index)
-			if err != nil {
-				return ctrl.Result{}, err
-			}
-			if !transferred {
-				return ctrl.Result{RequeueAfter: time.Second}, nil
-			}
-			if err := d.releaseCatalog(ctx, checkpoint.Namespace, &index.Artifact, publicArtifactOwner(checkpoint)); err != nil {
-				return ctrl.Result{}, err
-			}
-			complete, err := d.collectCatalog(ctx, types.NamespacedName{Namespace: checkpoint.Namespace, Name: index.Artifact.Name})
-			if err != nil {
-				return ctrl.Result{}, err
-			}
-			if !complete {
-				return ctrl.Result{RequeueAfter: time.Second}, nil
-			}
-			if !checkpointReleaseAccepted(checkpoint) {
-				return r.phase(ctx, checkpoint, "Deleting", "ReferenceReleased", "the exact checkpoint reference was released after inheriting workspaces acquired their own references")
-			}
-			return ctrl.Result{RequeueAfter: time.Millisecond}, r.releaseExport(ctx, indexCM)
-		}
-		controllerutil.RemoveFinalizer(checkpoint, checkpointFinalizer)
-		return ctrl.Result{}, r.Update(ctx, checkpoint)
-	}
-	if checkpoint.UID == "" {
+	switch {
+	case checkpoint.DeletionTimestamp != nil:
+		return r.retire(ctx, d, checkpoint, cm, index)
+	case checkpoint.UID == "":
 		return ctrl.Result{}, fmt.Errorf("checkpoint requires an exact Kubernetes UID")
+	case index == nil:
+		return r.selectSource(ctx, d, checkpoint)
+	case exportReleased(cm) || index.Retiring:
+		return ctrl.Result{}, fmt.Errorf("released checkpoint export cannot publish or acquire retained data")
+	default:
+		return r.publish(ctx, d, checkpoint, cm, index)
 	}
-	if index == nil {
-		if checkpoint.Status.Digest != "" {
-			return ctrl.Result{}, fmt.Errorf("checkpoint export catalog disappeared; reselection is closed")
-		}
-		workspace := &api.ExecutionWorkspace{}
-		if err := r.Get(ctx, types.NamespacedName{Namespace: checkpoint.Namespace, Name: checkpoint.Spec.WorkspaceRef.Name}, workspace); err != nil {
-			if apierrors.IsNotFound(err) && !controllerutil.ContainsFinalizer(checkpoint, checkpointFinalizer) {
-				// Without a source or export record, ownership is not established.
-				// Retry a possible cache miss without claiming status or finalizers.
-				return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
-			}
-			return r.phase(ctx, checkpoint, "Pending", "SourceUnavailable", "the pinned source workspace is unavailable")
-		}
-		provider := &api.ExecutionWorkspaceProvider{}
-		if err := r.Get(ctx, types.NamespacedName{Name: workspace.Spec.ProviderBinding.Name}, provider); err != nil {
+}
+
+// retire closes new restore admission, transfers published references, and
+// releases the finalizer once the exact reference is given up.
+func (r *CheckpointReconciler) retire(ctx context.Context, d *Lifecycle, checkpoint *api.ExecutionWorkspaceCheckpoint, cm *corev1.ConfigMap, index *checkpointExport) (ctrl.Result, error) {
+	protected := controllerutil.ContainsFinalizer(checkpoint, checkpointFinalizer)
+	switch {
+	case !protected && index != nil:
+		return r.reconcileExport(ctx, d, client.ObjectKeyFromObject(cm))
+	case !protected:
+		return ctrl.Result{}, nil
+	case index == nil && checkpoint.Status.Digest != "" && !checkpointReleaseAccepted(checkpoint):
+		return ctrl.Result{}, fmt.Errorf("checkpoint export catalog disappeared; cleanup is closed")
+	case index == nil:
+		return ctrl.Result{}, r.unprotect(ctx, checkpoint)
+	case exportReleased(cm):
+		if err := d.releaseExport(ctx, cm); err != nil {
 			return ctrl.Result{}, err
 		}
-		if provider.Spec.ControllerName != ControllerName {
-			return ctrl.Result{}, nil
-		}
-		if workspace.UID != checkpoint.Spec.WorkspaceRef.UID || provider.UID != workspace.Spec.ProviderBinding.UID {
-			return r.phase(ctx, checkpoint, "Failed", "SourceChanged", "the exact source workspace or provider binding changed")
-		}
-		if !provider.DeletionTimestamp.IsZero() {
-			return r.phase(ctx, checkpoint, "Pending", "Deleting", "new checkpoint export is blocked while the provider registration is deleting")
-		}
-		if provider.Spec.LifecycleState == api.ExecutionWorkspaceProviderDisabled {
-			return r.phase(ctx, checkpoint, "Pending", "Disabled", "checkpoint export is disabled")
-		}
-		if controllerutil.AddFinalizer(checkpoint, checkpointFinalizer) {
-			return ctrl.Result{RequeueAfter: time.Millisecond}, r.Update(ctx, checkpoint)
-		}
-		key := sdk.AllocationKey{Namespace: workspace.Namespace, Name: workspace.Name, WorkspaceUID: workspace.UID, ProviderUID: provider.UID}
-		cm, record, err := d.read(ctx, key)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		if err := d.requireJournalReadOnly(ctx, cm, record); err != nil {
-			return ctrl.Result{}, err
-		}
-		if !record.SuspendEnabled {
-			return r.phase(ctx, checkpoint, "Failed", "UnsupportedSource", "checkpoint export requires a DataOnly workspace")
-		}
-		failedSource := workspace.Status.State == api.ExecutionWorkspaceStateFailed || workspace.Status.State == api.ExecutionWorkspaceStateQuarantined
-		recovery := checkpoint.Spec.RecoverLastCheckpoint && failedSource
-		if failedSource && !recovery {
-			// A failed source never suspends again; only explicit recovery exports it.
-			return r.phase(ctx, checkpoint, "Pending", "AwaitingSuspension", "waiting for idle DataOnly suspension; failed work requires explicit recovery")
-		}
-		selected, ref := record.Checkpoint, record.CheckpointCatalog
-		if recovery && selected == nil {
-			selected, ref = record.InheritedCheckpoint, record.InheritedCatalog
-		}
-		if selected == nil || ref == nil {
-			return r.phase(ctx, checkpoint, "Pending", "AwaitingCheckpoint", "waiting for a verified Data checkpoint; attached work is never interrupted")
-		}
-		if !recovery && (record.Operation != "suspend" || record.Observation.State != sdk.AllocationStopped || record.Observation.RetainedData == nil || workspace.Spec.Attachment != nil || workspace.Status.State != api.ExecutionWorkspaceStateSuspended || workspace.Spec.DesiredState != api.ExecutionWorkspaceDesiredSuspended) {
-			return r.phase(ctx, checkpoint, "Pending", "AwaitingSuspension", "waiting for idle DataOnly suspension; failed work requires explicit recovery")
-		}
-		_, artifact, err := d.readCatalogReference(ctx, checkpoint.Namespace, ref)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		if artifact.ClassBinding != workspace.Spec.ClassBinding || artifact.ProviderBinding != workspace.Spec.ProviderBinding || !artifact.Owners[workspaceArtifactOwner(key)] || !reflect.DeepEqual(artifact.Checkpoint, *selected) {
-			return r.phase(ctx, checkpoint, "Failed", "ArtifactUnavailable", "the exact source no longer owns the verified Data artifact")
-		}
-		index = &checkpointExport{Version: catalogVersion, Checkpoint: api.ObjectIdentityReference{Name: checkpoint.Name, UID: checkpoint.UID}, SourceWorkspace: checkpoint.Spec.WorkspaceRef, ProviderUID: provider.UID, Artifact: *ref, AcquisitionIssued: new(bool)}
-		data, err := json.Marshal(index)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		keyCM := exportKey(checkpoint.Namespace, checkpoint.UID)
-		indexCM = &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: keyCM.Namespace, Name: keyCM.Name, Labels: map[string]string{exportLabel: string(checkpoint.UID), providerLabel: string(provider.UID)}, Finalizers: []string{exportProtectionFinalizer}, OwnerReferences: []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: "ExecutionWorkspaceCheckpoint", Name: checkpoint.Name, UID: checkpoint.UID}}}, Data: map[string]string{exportDataKey: string(data)}}
-		if err := r.Create(ctx, indexCM); err != nil {
-			return ctrl.Result{}, err
-		}
-		// The exact UID index freezes selection before the public digest or
-		// retained reference is published. A retry cannot choose newer data.
-		checkpoint.Status.Digest = artifact.Digest
-		checkpoint.Status.ClassBinding = &artifact.ClassBinding
-		checkpoint.Status.CreatedAt = artifact.Checkpoint.CreatedAt.DeepCopy()
-		return r.phase(ctx, checkpoint, "Pending", "CapturingReference", "recorded the immutable Data checkpoint selected for export")
+		return ctrl.Result{}, r.unprotect(ctx, checkpoint)
+	case checkpoint.Status.Phase != phaseDeleting:
+		return r.phase(ctx, checkpoint, phaseDeleting, "TransferringReferences", "closed new restore admission before freezing previously published workspace references")
 	}
-	catalogCM, artifact, err := d.readCatalogReference(ctx, checkpoint.Namespace, &index.Artifact)
+	neverAcquired, err := d.releaseReference(ctx, cm, index)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if index.ProviderUID != artifact.ProviderBinding.UID || (checkpoint.Status.Digest != "" && checkpoint.Status.Digest != artifact.Digest) || (checkpoint.Status.ClassBinding != nil && *checkpoint.Status.ClassBinding != artifact.ClassBinding) {
-		return ctrl.Result{}, sdk.ErrStaleIdentity
-	}
-	if index.AcquisitionIssued == nil || !*index.AcquisitionIssued {
-		sourceOwner := "workspace:" + checkpoint.Namespace + "/" + index.SourceWorkspace.Name + ":" + string(index.SourceWorkspace.UID)
-		if artifact.Deleting || artifact.Collected || !catalogCM.DeletionTimestamp.IsZero() || !controllerutil.ContainsFinalizer(catalogCM, catalogFinalizer) ||
-			(!artifact.Owners[sourceOwner] && !artifact.Owners[publicArtifactOwner(checkpoint)]) {
-			return r.phase(ctx, checkpoint, "Failed", "ReferenceUnavailable", "the selected Data artifact is unavailable; retained-reference acquisition was not issued")
+	if !checkpointReleaseAccepted(checkpoint) {
+		message := "the exact checkpoint reference was released after inheriting workspaces acquired their own references"
+		if neverAcquired {
+			message = "released only the exact export metadata; no retained-reference acquisition was ever issued"
 		}
-		index.AcquisitionIssued = new(true)
-		return ctrl.Result{RequeueAfter: time.Millisecond}, d.saveExport(ctx, indexCM, index)
+		return r.phase(ctx, checkpoint, phaseDeleting, reasonReferenceReleased, message)
 	}
-	if err := d.acquireCatalog(ctx, checkpoint.Namespace, &index.Artifact, "workspace:"+checkpoint.Namespace+"/"+index.SourceWorkspace.Name+":"+string(index.SourceWorkspace.UID), publicArtifactOwner(checkpoint)); err != nil {
-		return r.phase(ctx, checkpoint, "Failed", "ReferenceUnavailable", "the selected Data artifact was released before export completed")
+	return ctrl.Result{RequeueAfter: checkpointAdvance}, d.releaseExport(ctx, cm)
+}
+
+func (r *CheckpointReconciler) unprotect(ctx context.Context, checkpoint *api.ExecutionWorkspaceCheckpoint) error {
+	controllerutil.RemoveFinalizer(checkpoint, checkpointFinalizer)
+	return r.Update(ctx, checkpoint)
+}
+
+// selectSource freezes which Data artifact a new checkpoint exports.
+func (r *CheckpointReconciler) selectSource(ctx context.Context, d *Lifecycle, checkpoint *api.ExecutionWorkspaceCheckpoint) (ctrl.Result, error) {
+	if checkpoint.Status.Digest != "" {
+		return ctrl.Result{}, fmt.Errorf("checkpoint export catalog disappeared; reselection is closed")
 	}
-	if err := d.verifyCheckpoint(ctx, &artifact.Checkpoint); err != nil {
-		return r.phase(ctx, checkpoint, "Failed", "VerificationFailed", "the retained Data artifact or immutable restore template changed")
+	workspace, provider := &api.ExecutionWorkspace{}, &api.ExecutionWorkspaceProvider{}
+	found, err := kit.Find(ctx, r, types.NamespacedName{Namespace: checkpoint.Namespace, Name: checkpoint.Spec.WorkspaceRef.Name}, workspace)
+	if err == nil && !found && !controllerutil.ContainsFinalizer(checkpoint, checkpointFinalizer) {
+		// Without a source or export record, ownership is not established.
+		// Retry a possible cache miss without claiming status or finalizers.
+		return ctrl.Result{RequeueAfter: checkpointRecheck}, nil
 	}
+	if !found {
+		return r.phase(ctx, checkpoint, phasePending, "SourceUnavailable", "the pinned source workspace is unavailable")
+	}
+	if err := r.Get(ctx, types.NamespacedName{Name: workspace.Spec.ProviderBinding.Name}, provider); err != nil {
+		return ctrl.Result{}, err
+	}
+	switch {
+	case provider.Spec.ControllerName != ControllerName:
+		return ctrl.Result{}, nil
+	case workspace.UID != checkpoint.Spec.WorkspaceRef.UID || provider.UID != workspace.Spec.ProviderBinding.UID:
+		return r.phase(ctx, checkpoint, phaseFailed, "SourceChanged", "the exact source workspace or provider binding changed")
+	case !provider.DeletionTimestamp.IsZero():
+		return r.phase(ctx, checkpoint, phasePending, "Deleting", "new checkpoint export is blocked while the provider registration is deleting")
+	case provider.Spec.LifecycleState == api.ExecutionWorkspaceProviderDisabled:
+		return r.phase(ctx, checkpoint, phasePending, "Disabled", "checkpoint export is disabled")
+	case controllerutil.AddFinalizer(checkpoint, checkpointFinalizer):
+		return ctrl.Result{RequeueAfter: checkpointAdvance}, r.Update(ctx, checkpoint)
+	}
+	cm, record, err := d.Read(ctx, kit.KeyOf(workspace))
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := d.Marked(workspace, cm, record); err != nil {
+		return ctrl.Result{}, err
+	}
+	selected, ref, wait := selectCheckpoint(checkpoint, workspace, record)
+	if wait != nil {
+		return r.phase(ctx, checkpoint, wait.phase, wait.reason, wait.message)
+	}
+	_, artifact, err := d.readCatalogReference(ctx, checkpoint.Namespace, ref)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if artifact.ClassBinding != workspace.Spec.ClassBinding || artifact.ProviderBinding != workspace.Spec.ProviderBinding || !artifact.Owners[workspaceArtifactOwner(kit.KeyOf(workspace))] || !reflect.DeepEqual(artifact.Checkpoint, *selected) {
+		return r.phase(ctx, checkpoint, phaseFailed, "ArtifactUnavailable", "the exact source no longer owns the verified Data artifact")
+	}
+	// The exact UID index freezes selection before the public digest or
+	// retained reference is published. A retry cannot choose newer data.
+	if err := r.createExport(ctx, checkpoint, provider.UID, ref); err != nil {
+		return ctrl.Result{}, err
+	}
+	describe(checkpoint, artifact)
+	return r.phase(ctx, checkpoint, phasePending, "CapturingReference", "recorded the immutable Data checkpoint selected for export")
+}
+
+// notReady explains why a source has no artifact to export yet, or ever.
+type notReady struct{ phase, reason, message string }
+
+func selectCheckpoint(checkpoint *api.ExecutionWorkspaceCheckpoint, workspace *api.ExecutionWorkspace, record *journalRecord) (*checkpointRecord, *catalogReference, *notReady) {
+	awaitingSuspension := &notReady{phasePending, "AwaitingSuspension", "waiting for idle DataOnly suspension; failed work requires explicit recovery"}
+	failed := workspace.Status.State == api.ExecutionWorkspaceStateFailed || workspace.Status.State == api.ExecutionWorkspaceStateQuarantined
+	recovery := checkpoint.Spec.RecoverLastCheckpoint && failed
+	selected, ref := record.Checkpoint, record.CheckpointCatalog
+	if recovery && selected == nil {
+		selected, ref = record.InheritedCheckpoint, record.InheritedCatalog
+	}
+	idle := record.Operation == kit.OperationSuspend && record.Observation.State == sdk.AllocationStopped && record.Observation.RetainedData != nil &&
+		workspace.Spec.Attachment == nil && workspace.Status.State == api.ExecutionWorkspaceStateSuspended && workspace.Spec.DesiredState == api.ExecutionWorkspaceDesiredSuspended
+	switch {
+	case !record.SuspendEnabled:
+		return nil, nil, &notReady{phaseFailed, "UnsupportedSource", "checkpoint export requires a DataOnly workspace"}
+	case failed && !recovery:
+		// A failed source never suspends again; only explicit recovery exports it.
+		return nil, nil, awaitingSuspension
+	case selected == nil || ref == nil:
+		return nil, nil, &notReady{phasePending, "AwaitingCheckpoint", "waiting for a verified Data checkpoint; attached work is never interrupted"}
+	case !recovery && !idle:
+		return nil, nil, awaitingSuspension
+	default:
+		return selected, ref, nil
+	}
+}
+
+func (r *CheckpointReconciler) createExport(ctx context.Context, checkpoint *api.ExecutionWorkspaceCheckpoint, provider types.UID, ref *catalogReference) error {
+	identity, key := api.ObjectIdentityReference{Name: checkpoint.Name, UID: checkpoint.UID}, exportKey(checkpoint.Namespace, checkpoint.UID)
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+		Namespace: key.Namespace, Name: key.Name, Finalizers: []string{exportProtectionFinalizer}, OwnerReferences: checkpointOwner(identity),
+		Labels: map[string]string{exportLabel: string(checkpoint.UID), providerLabel: string(provider)},
+	}}
+	if err := encodeRecord(cm, exportDataKey, &checkpointExport{Version: catalogVersion, Checkpoint: identity, SourceWorkspace: checkpoint.Spec.WorkspaceRef, ProviderUID: provider, Artifact: *ref, AcquisitionIssued: new(false)}); err != nil {
+		return err
+	}
+	return r.Create(ctx, cm)
+}
+
+func describe(checkpoint *api.ExecutionWorkspaceCheckpoint, artifact *checkpointArtifact) {
 	checkpoint.Status.Digest = artifact.Digest
 	checkpoint.Status.ClassBinding = &artifact.ClassBinding
 	checkpoint.Status.CreatedAt = artifact.Checkpoint.CreatedAt.DeepCopy()
-	return r.phase(ctx, checkpoint, "Ready", "DataRetained", "verified Data is retained independently of its source workspace")
+}
+
+// publish acquires the retained reference and verifies the artifact it names.
+func (r *CheckpointReconciler) publish(ctx context.Context, d *Lifecycle, checkpoint *api.ExecutionWorkspaceCheckpoint, cm *corev1.ConfigMap, index *checkpointExport) (ctrl.Result, error) {
+	catalog, artifact, err := d.readCatalogReference(ctx, checkpoint.Namespace, &index.Artifact)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	status := checkpoint.Status
+	if index.ProviderUID != artifact.ProviderBinding.UID || status.Digest != "" && status.Digest != artifact.Digest || status.ClassBinding != nil && *status.ClassBinding != artifact.ClassBinding {
+		return ctrl.Result{}, sdk.ErrStaleIdentity
+	}
+	source, public := index.sourceOwner(checkpoint.Namespace), index.publicOwner(checkpoint.Namespace)
+	if index.AcquisitionIssued == nil || !*index.AcquisitionIssued {
+		if artifact.Deleting || artifact.Collected || !catalog.DeletionTimestamp.IsZero() || !controllerutil.ContainsFinalizer(catalog, catalogFinalizer) || !artifact.Owners[source] && !artifact.Owners[public] {
+			return r.phase(ctx, checkpoint, phaseFailed, "ReferenceUnavailable", "the selected Data artifact is unavailable; retained-reference acquisition was not issued")
+		}
+		index.AcquisitionIssued = new(true)
+		return ctrl.Result{}, cmp.Or(d.saveExport(ctx, cm, index), errAdvance)
+	}
+	if err := d.acquireCatalog(ctx, checkpoint.Namespace, &index.Artifact, source, public); err != nil {
+		return r.phase(ctx, checkpoint, phaseFailed, "ReferenceUnavailable", "the selected Data artifact was released before export completed")
+	}
+	if err := d.verifyCheckpoint(ctx, &artifact.Checkpoint); err != nil {
+		return r.phase(ctx, checkpoint, phaseFailed, "VerificationFailed", "the retained Data artifact or immutable restore template changed")
+	}
+	describe(checkpoint, artifact)
+	return r.phase(ctx, checkpoint, phaseReady, "DataRetained", "verified Data is retained independently of its source workspace")
 }
 
 func checkpointReleaseAccepted(checkpoint *api.ExecutionWorkspaceCheckpoint) bool {
-	condition := meta.FindStatusCondition(checkpoint.Status.Conditions, "Ready")
-	return checkpoint.Status.Phase == "Deleting" && condition != nil && condition.Status == metav1.ConditionFalse && condition.Reason == "ReferenceReleased" && condition.ObservedGeneration == checkpoint.Generation
+	condition := meta.FindStatusCondition(checkpoint.Status.Conditions, conditionReady)
+	return checkpoint.Status.Phase == phaseDeleting && condition != nil && condition.Status == metav1.ConditionFalse && condition.Reason == reasonReferenceReleased && condition.ObservedGeneration == checkpoint.Generation
 }
 
-func (d *Lifecycle) checkpointTransfersComplete(ctx context.Context, checkpoint *api.ExecutionWorkspaceCheckpoint, index *checkpointExport) (bool, error) {
-	_, artifact, err := d.readCatalogReference(ctx, checkpoint.Namespace, &index.Artifact)
-	if err != nil {
-		return false, err
-	}
-	if !index.Retiring {
-		return false, fmt.Errorf("checkpoint transfers have no durable retirement fence")
-	}
-	for _, transfer := range index.Transfers {
-		workspace := &api.ExecutionWorkspace{}
-		err := d.client.Get(ctx, clientKey(transfer.Key), workspace)
-		if err != nil && !apierrors.IsNotFound(err) {
-			return false, err
-		}
-		if apierrors.IsNotFound(err) || workspace.UID != transfer.Key.WorkspaceUID || workspaceHasMaintenanceIntent(workspace) || workspace.DeletionTimestamp != nil || !workspaceHasCoreAdmission(workspace) {
-			continue
-		}
-		if artifact.Owners[workspaceArtifactOwner(transfer.Key)] {
-			continue
-		}
-		request := workspace.Spec.Workload
-		if request == nil || request.Key != transfer.Key || request.Sequence != transfer.Sequence || request.Revision != transfer.Revision || request.RestoreFrom == nil ||
-			request.RestoreFrom.Name != checkpoint.Name || request.RestoreFrom.UID != checkpoint.UID || request.RestoreFrom.Digest != artifact.Digest ||
-			request.Runtime == nil || request.Runtime.ClassBinding != artifact.ClassBinding || workspace.Spec.ProviderBinding != artifact.ProviderBinding || !workspaceHasCoreAdmission(workspace) {
-			return false, sdk.ErrStaleIdentity
-		}
-		return false, nil
-	}
-	return true, nil
-}
-
+// phase publishes progress only against the exact version it was derived from.
 func (r *CheckpointReconciler) phase(ctx context.Context, checkpoint *api.ExecutionWorkspaceCheckpoint, phase, reason, message string) (ctrl.Result, error) {
 	before := &api.ExecutionWorkspaceCheckpoint{}
 	if err := r.Get(ctx, client.ObjectKeyFromObject(checkpoint), before); err != nil {
@@ -296,70 +316,112 @@ func (r *CheckpointReconciler) phase(ctx context.Context, checkpoint *api.Execut
 	}
 	checkpoint.Status.Phase = phase
 	status := metav1.ConditionFalse
-	if phase == "Ready" {
+	if phase == phaseReady {
 		status = metav1.ConditionTrue
 	}
-	meta.SetStatusCondition(&checkpoint.Status.Conditions, metav1.Condition{Type: "Ready", Status: status, Reason: reason, Message: message, ObservedGeneration: checkpoint.Generation, LastTransitionTime: metav1.Now()})
+	meta.SetStatusCondition(&checkpoint.Status.Conditions, metav1.Condition{Type: conditionReady, Status: status, Reason: reason, Message: message, ObservedGeneration: checkpoint.Generation})
 	if reflect.DeepEqual(before.Status, checkpoint.Status) {
-		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+		return ctrl.Result{RequeueAfter: checkpointRecheck}, nil
 	}
-	checkpoint.ResourceVersion = before.ResourceVersion
-	return ctrl.Result{RequeueAfter: 30 * time.Second}, r.Status().Patch(ctx, checkpoint, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+	return ctrl.Result{RequeueAfter: checkpointRecheck}, kit.PatchStatus(ctx, r, before, checkpoint)
 }
 
-func (r *CheckpointReconciler) reconcileCatalog(ctx context.Context, d *Lifecycle, key types.NamespacedName) (ctrl.Result, error) {
-	cm, artifact, err := d.readCatalog(ctx, key)
-	if apierrors.IsNotFound(err) {
-		return ctrl.Result{}, nil
+// reconcileExport finishes an index that may outlive its checkpoint during
+// namespace or foreground garbage collection. Its immutable identities still
+// authorize release, never a new export or import.
+func (r *CheckpointReconciler) reconcileExport(ctx context.Context, d *Lifecycle, key client.ObjectKey) (ctrl.Result, error) {
+	cm := &corev1.ConfigMap{}
+	if found, err := kit.Find(ctx, r, key, cm); !found {
+		return ctrl.Result{}, err
 	}
+	index, err := exportRecord(cm)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	provider := &api.ExecutionWorkspaceProvider{}
-	if err := r.Get(ctx, types.NamespacedName{Name: artifact.ProviderBinding.Name}, provider); err != nil {
+	if err := d.protectExport(ctx, cm); err != nil {
+		return ctrl.Result{}, err
+	}
+	checkpoint := &api.ExecutionWorkspaceCheckpoint{}
+	found, err := kit.Find(ctx, r, client.ObjectKey{Namespace: cm.Namespace, Name: index.Checkpoint.Name}, checkpoint)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if found && checkpoint.UID == index.Checkpoint.UID && (checkpoint.DeletionTimestamp.IsZero() || controllerutil.ContainsFinalizer(checkpoint, checkpointFinalizer)) {
+		return r.reconcileCheckpoint(ctx, d, client.ObjectKeyFromObject(checkpoint))
+	}
+	if !exportReleased(cm) {
+		// Without the checkpoint, only this provider's own recorded lifetime
+		// authorizes giving up its reference.
+		if err := r.verifyProvider(ctx, index.ProviderUID); err != nil {
+			return ctrl.Result{}, err
+		}
+		if _, err := d.releaseReference(ctx, cm, index); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	return ctrl.Result{}, d.releaseExport(ctx, cm)
+}
+
+func (r *CheckpointReconciler) verifyProvider(ctx context.Context, uid types.UID) error {
+	providers := &api.ExecutionWorkspaceProviderList{}
+	if err := r.List(ctx, providers); err != nil {
+		return err
+	}
+	if !slices.ContainsFunc(providers.Items, func(provider api.ExecutionWorkspaceProvider) bool {
+		return provider.UID == uid && provider.Spec.ControllerName == ControllerName
+	}) {
+		return sdk.ErrStaleIdentity
+	}
+	return nil
+}
+
+// reconcileCatalog releases vanished owners and collects unowned data. The
+// exact registration is kept through retained-data cleanup: a missing or
+// replaced one cannot establish this controller's catalog ownership.
+func (r *CheckpointReconciler) reconcileCatalog(ctx context.Context, d *Lifecycle, key types.NamespacedName) (ctrl.Result, error) {
+	cm, artifact, err := d.readCatalog(ctx, key)
+	if err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	// Keep the exact registration through retained-data cleanup. A missing or
-	// replaced registration cannot establish this controller's catalog ownership.
-	if provider.UID != artifact.ProviderBinding.UID || provider.Spec.ControllerName != ControllerName {
-		return ctrl.Result{}, nil
+	provider := &api.ExecutionWorkspaceProvider{}
+	if found, err := kit.Find(ctx, r, types.NamespacedName{Name: artifact.ProviderBinding.Name}, provider); !found || provider.UID != artifact.ProviderBinding.UID || provider.Spec.ControllerName != ControllerName {
+		return ctrl.Result{}, err
 	}
+	released := false
 	for owner, active := range artifact.Owners {
 		if !active {
 			continue
 		}
-		object, ownerKey, uid, err := ownerObject(owner)
+		exists, err := d.ownerLifetime(ctx, key.Namespace, owner)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
-		if ownerKey.Namespace != key.Namespace {
-			return ctrl.Result{}, fmt.Errorf("checkpoint owner namespace differs from the catalog")
-		}
-		err = r.Get(ctx, ownerKey, object)
-		if err != nil && !apierrors.IsNotFound(err) {
-			return ctrl.Result{}, err
-		}
-		if apierrors.IsNotFound(err) || object.GetUID() != uid {
-			artifact.Owners[owner] = false
-			if activeOwners(artifact) == 0 {
-				artifact.Deleting = true
-			}
-			return ctrl.Result{RequeueAfter: time.Millisecond}, d.saveCatalog(ctx, cm, artifact)
+		if !exists {
+			artifact.release(owner)
+			released = true
 		}
 	}
-	_, err = d.collectCatalog(ctx, key)
-	return ctrl.Result{RequeueAfter: 30 * time.Second}, err
+	if released {
+		if err := d.saveCatalog(ctx, cm, artifact); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	return ctrl.Result{RequeueAfter: checkpointRecheck}, d.collectCatalog(ctx, key)
 }
 
+// SetupWithManager watches checkpoints and the ConfigMaps that retain them.
 func (r *CheckpointReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).Named("substrate-workspace-checkpoint").For(&api.ExecutionWorkspaceCheckpoint{}).
 		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, object client.Object) []reconcile.Request {
-			if object.GetLabels()[exportLabel] != "" || controllerutil.ContainsFinalizer(object, exportProtectionFinalizer) {
-				return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: object.GetNamespace(), Name: "export/" + object.GetName()}}}
-			}
-			if object.GetLabels()[catalogLabel] != catalogVersion {
+			prefix := ""
+			switch {
+			case object.GetLabels()[exportLabel] != "" || controllerutil.ContainsFinalizer(object, exportProtectionFinalizer):
+				prefix = exportRequest
+			case object.GetLabels()[catalogLabel] == catalogVersion:
+				prefix = catalogRequest
+			default:
 				return nil
 			}
-			return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: object.GetNamespace(), Name: "catalog/" + object.GetName()}}}
+			return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: object.GetNamespace(), Name: prefix + object.GetName()}}}
 		})).Complete(r)
 }

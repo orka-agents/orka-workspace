@@ -11,6 +11,7 @@ import (
 	"time"
 
 	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
 	sdk "github.com/orka-agents/orka-workspace/sdk"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -157,7 +158,7 @@ func warmAttach(t *testing.T, variant string) (*ExecutionWorkspaceReconciler, cl
 		return ledger.call("native "+method, simulatedNativeLatency)
 	}}
 	r := &ExecutionWorkspaceReconciler{Client: ledgerClient(c, ledger), Control: native, Config: config, challengeClient: native}
-	key := ctrl.Request{NamespacedName: clientKey(request.Key)}
+	key := ctrl.Request{NamespacedName: kit.WorkspaceKey(request.Key)}
 	for range 16 {
 		if _, err := r.Reconcile(t.Context(), key); err != nil {
 			t.Fatal(err)
@@ -198,7 +199,7 @@ func TestWarmAttachPassBudget(t *testing.T) {
 			r, c, _, request, ledger := warmAttach(t, variant)
 			ledger.start()
 			began := time.Now()
-			if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: clientKey(request.Key)}); err != nil {
+			if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: kit.WorkspaceKey(request.Key)}); err != nil {
 				t.Fatal(err)
 			}
 			counts := ledger.stop()
@@ -243,30 +244,30 @@ func TestWarmAttachFallsBackToTheFullPassOnAnyChange(t *testing.T) {
 	t.Run("unprotected journal", func(t *testing.T) {
 		r, c, _, request, _ := warmAttach(t, "private")
 		cm := &corev1.ConfigMap{}
-		if err := c.Get(t.Context(), journalKey(request.Key), cm); err != nil {
+		if err := c.Get(t.Context(), format.Key(request.Key), cm); err != nil {
 			t.Fatal(err)
 		}
 		cm.Finalizers = nil
 		if err := c.Update(t.Context(), cm); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: clientKey(request.Key)}); err != nil {
+		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: kit.WorkspaceKey(request.Key)}); err != nil {
 			t.Fatal(err)
 		}
-		if err := c.Get(t.Context(), journalKey(request.Key), cm); err != nil || !slices.Contains(cm.Finalizers, journalProtectionFinalizer) {
+		if err := c.Get(t.Context(), format.Key(request.Key), cm); err != nil || !slices.Contains(cm.Finalizers, format.Finalizer()) {
 			t.Fatalf("EnsureAllocation did not restore the journal's protection: %v", err)
 		}
 		requireWarmReady(t, c, request)
 	})
 	t.Run("moved Actor version", func(t *testing.T) {
 		r, c, native, request, _ := warmAttach(t, "private")
-		_, record, err := driver(c, native).read(t.Context(), request.Key)
+		_, record, err := driver(c, native).Read(t.Context(), request.Key)
 		if err != nil {
 			t.Fatal(err)
 		}
 		actor := native.actors[refKey(actorRef(record))]
 		actor.Metadata.Version++
-		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: clientKey(request.Key)}); err == nil {
+		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: kit.WorkspaceKey(request.Key)}); err == nil {
 			t.Fatal("an Actor whose version moved after its challenge stayed Ready")
 		}
 		if workspace := bindingWorkspace(t, c, request.Key); workspace.Status.Allocation.State == sdk.AllocationReady || sdk.ConditionIsTrue(workspace.Status.Conditions, string(api.ConditionWorkspaceDataPlaneReady)) {
@@ -275,22 +276,22 @@ func TestWarmAttachFallsBackToTheFullPassOnAnyChange(t *testing.T) {
 	})
 	t.Run("changed egress", func(t *testing.T) {
 		r, c, native, request, _ := warmAttach(t, "private")
-		_, record, err := driver(c, native).read(t.Context(), request.Key)
+		_, record, err := driver(c, native).Read(t.Context(), request.Key)
 		if err != nil {
 			t.Fatal(err)
 		}
 		native.egress[refKey(actorRef(record))].Rules = nil
-		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: clientKey(request.Key)}); err == nil {
+		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: kit.WorkspaceKey(request.Key)}); err == nil {
 			t.Fatal("a changed egress policy stayed Ready")
 		}
 	})
 	t.Run("withdrawn credentials", func(t *testing.T) {
 		r, c, native, request, _ := warmAttach(t, "private")
 		r.Config = Config{RouterEndpoint: fixtureRouter}
-		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: clientKey(request.Key)}); err == nil {
+		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: kit.WorkspaceKey(request.Key)}); err == nil {
 			t.Fatal("withdrawn credential injection stayed Ready")
 		}
-		_, record, err := driver(c, native).read(t.Context(), request.Key)
+		_, record, err := driver(c, native).Read(t.Context(), request.Key)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -305,7 +306,7 @@ func TestWarmAttachFallsBackToTheFullPassOnAnyChange(t *testing.T) {
 		if err := c.Update(t.Context(), workspace); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: clientKey(request.Key)}); err != nil {
+		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: kit.WorkspaceKey(request.Key)}); err != nil {
 			t.Fatal(err)
 		}
 		if workspace := bindingWorkspace(t, c, request.Key); workspace.Status.ObservedGeneration == workspace.Generation && workspace.Status.AttachedEpoch != 0 {
@@ -321,7 +322,7 @@ func TestWarmAttachFallsBackToTheFullPassOnAnyChange(t *testing.T) {
 					return err
 				}
 				// Disable the provider once the pass has read the journal during observation.
-				if !disabled && key.Name == journalKey(request.Key).Name {
+				if !disabled && key.Name == format.Key(request.Key).Name {
 					disabled = true
 					p := &api.ExecutionWorkspaceProvider{}
 					if err := c.Get(ctx, client.ObjectKey{Name: "substrate"}, p); err != nil {
@@ -336,7 +337,7 @@ func TestWarmAttachFallsBackToTheFullPassOnAnyChange(t *testing.T) {
 			},
 		})
 		_ = native
-		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: clientKey(request.Key)}); err == nil {
+		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: kit.WorkspaceKey(request.Key)}); err == nil {
 			t.Fatal("a workspace whose provider was disabled during observation must fail admission")
 		}
 		if workspace := bindingWorkspace(t, c, request.Key); workspace.Status.Allocation.State == sdk.AllocationReady || sdk.ConditionIsTrue(workspace.Status.Conditions, string(api.ConditionWorkspaceDataPlaneReady)) {

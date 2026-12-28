@@ -2,73 +2,90 @@ package substrate
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 
 	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
 	sdk "github.com/orka-agents/orka-workspace/sdk"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+const retentionClassLabel = "substrate.workspace.orka.ai/class-uid"
+
 // A bounded provider-owned ConfigMap serializes suspended occupancy. A pending
-// capture reserves its slot before any native effect; resume/deletion release it.
-// Missing occupied records fail closed rather than silently reset the quota.
+// capture reserves its slot before any native effect; resume and deletion
+// release it. Missing occupied records fail closed rather than reset the quota.
 func retentionKey(record *journalRecord) types.NamespacedName {
-	sum := sha256.Sum256([]byte(string(record.Request.Key.ProviderUID) + "\x00" + string(record.Request.Runtime.ClassBinding.UID)))
-	return types.NamespacedName{Namespace: record.Request.Key.Namespace, Name: "substrate-retention-" + hex.EncodeToString(sum[:20])}
+	key := record.Request.Key
+	return types.NamespacedName{Namespace: key.Namespace, Name: kit.ObjectName("substrate-retention-", string(key.ProviderUID)+"\x00"+string(record.Request.Runtime.ClassBinding.UID))}
 }
+
+func occupantKey(key sdk.AllocationKey) string { return "workspace-" + string(key.WorkspaceUID) }
+
+// retentionLedger reads the class's occupancy, nil when none was ever created.
+func (d *Lifecycle) retentionLedger(ctx context.Context, record *journalRecord) (*corev1.ConfigMap, error) {
+	cm := &corev1.ConfigMap{}
+	if found, err := kit.Find(ctx, d.Client, retentionKey(record), cm); !found {
+		return nil, err
+	}
+	if cm.Labels[providerLabel] != string(record.Request.Key.ProviderUID) || cm.Labels[retentionClassLabel] != string(record.Request.Runtime.ClassBinding.UID) {
+		return nil, sdk.ErrStaleIdentity
+	}
+	return cm, nil
+}
+
+func newRetentionLedger(record *journalRecord, limit string) *corev1.ConfigMap {
+	key, class := retentionKey(record), record.Request.Runtime.ClassBinding
+	return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+		Namespace: key.Namespace, Name: key.Name,
+		Labels:          map[string]string{providerLabel: string(record.Request.Key.ProviderUID), retentionClassLabel: string(class.UID)},
+		OwnerReferences: []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: "ExecutionWorkspaceClass", Name: class.Name, UID: class.UID}},
+	}, Data: map[string]string{"limit": limit}}
+}
+
 func (d *Lifecycle) reserveSuspended(ctx context.Context, record *journalRecord) error {
 	if record.MaxSuspended == nil {
 		return nil
 	}
-	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-		key := retentionKey(record)
-		cm := &corev1.ConfigMap{}
-		err := d.client.Get(ctx, key, cm)
-		if apierrors.IsNotFound(err) {
-			if err := d.verifySuspendedOccupancy(ctx, record, nil); err != nil {
-				return err
-			}
-			cm = &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name, Labels: map[string]string{providerLabel: string(record.Request.Key.ProviderUID), "substrate.workspace.orka.ai/class-uid": string(record.Request.Runtime.ClassBinding.UID)}, OwnerReferences: []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: "ExecutionWorkspaceClass", Name: record.Request.Runtime.ClassBinding.Name, UID: record.Request.Runtime.ClassBinding.UID}}}, Data: map[string]string{"limit": strconv.Itoa(int(*record.MaxSuspended))}}
-			if err := d.client.Create(ctx, cm); err != nil {
-				if apierrors.IsAlreadyExists(err) {
-					return apierrors.NewConflict(corev1.Resource("configmaps"), cm.Name, err)
-				}
-				return err
-			}
-		} else if err != nil {
+	limit := strconv.Itoa(int(*record.MaxSuspended))
+	owner, journal := occupantKey(record.Request.Key), d.Key(record.Request.Key).Name
+	return kit.Retry(func() error {
+		cm, err := d.retentionLedger(ctx, record)
+		if err != nil {
 			return err
 		}
-		if cm.Labels[providerLabel] != string(record.Request.Key.ProviderUID) || cm.Labels["substrate.workspace.orka.ai/class-uid"] != string(record.Request.Runtime.ClassBinding.UID) || cm.Data["limit"] != strconv.Itoa(int(*record.MaxSuspended)) {
+		if cm != nil && cm.Data["limit"] != limit {
 			return sdk.ErrStaleIdentity
 		}
-		owner := "workspace-" + string(record.Request.Key.WorkspaceUID)
-		if cm.Data[owner] == journalKey(record.Request.Key).Name {
+		if cm != nil && cm.Data[owner] == journal {
 			return nil
 		}
-		if record.Operation == "suspend" {
+		if cm != nil && record.Operation == kit.OperationSuspend {
 			return fmt.Errorf("suspended workspace lost its reserved occupancy identity")
 		}
-		// The ledger name, labels, and limit are reproducible by anyone who can
-		// write ConfigMaps here. Rescan retained evidence before adding an occupant
-		// so a recreated or edited ledger cannot reset the quota.
+		// Anyone who can write ConfigMaps here can reproduce the ledger. Rescan
+		// retained evidence before adding an occupant, so a recreated or edited
+		// ledger cannot reset the quota.
 		if err := d.verifySuspendedOccupancy(ctx, record, cm); err != nil {
 			return err
+		}
+		if cm == nil {
+			cm = newRetentionLedger(record, limit)
+			if err := kit.CreateOnce(ctx, d.Client, cm); err != nil {
+				return err
+			}
 		}
 		if len(cm.Data)-1 >= int(*record.MaxSuspended) {
 			return fmt.Errorf("native class suspended workspace capacity is full")
 		}
-		cm.Data[owner] = journalKey(record.Request.Key).Name
-		return d.client.Update(ctx, cm)
+		cm.Data[owner] = journal
+		return d.Client.Update(ctx, cm)
 	})
 }
 
@@ -76,65 +93,44 @@ func (d *Lifecycle) reserveSuspended(ctx context.Context, record *journalRecord)
 // record's class is unreadable or absent from the ledger. A nil ledger accepts
 // no retained evidence at all.
 func (d *Lifecycle) verifySuspendedOccupancy(ctx context.Context, record *journalRecord, ledger *corev1.ConfigMap) error {
-	var journals corev1.ConfigMapList
-	if err := d.client.List(ctx, &journals, client.InNamespace(record.Request.Key.Namespace), client.MatchingLabels{providerLabel: string(record.Request.Key.ProviderUID)}); err != nil {
+	journals := &corev1.ConfigMapList{}
+	if err := d.Client.List(ctx, journals, client.InNamespace(record.Request.Key.Namespace), client.MatchingLabels{providerLabel: string(record.Request.Key.ProviderUID)}); err != nil {
 		return err
 	}
-	for _, object := range journals.Items {
-		raw, hasRecord := object.Data[journalDataKey]
-		if !hasRecord && !strings.HasPrefix(object.Name, "substrate-workspace-") && !strings.HasPrefix(object.Name, "substrate-history-") {
+	for i := range journals.Items {
+		object := &journals.Items[i]
+		if _, journal := object.Data[kit.JournalDataKey]; !journal && !strings.HasPrefix(object.Name, "substrate-workspace-") && !strings.HasPrefix(object.Name, "substrate-history-") {
 			continue // Ownership anchors and quota ledgers are not journals.
 		}
-		if len(raw) == 0 || len(raw) > MaxJournalBytes {
-			return fmt.Errorf("cannot account for native journal %q: invalid record size", object.Name)
-		}
-		var existing journalRecord
-		if err := json.Unmarshal([]byte(raw), &existing); err != nil {
-			return fmt.Errorf("cannot account for native journal %q: %w", object.Name, err)
-		}
-		if existing.Version != journalVersion {
-			return fmt.Errorf("cannot account for native journal %q: unsupported journal version %q", object.Name, existing.Version)
-		}
-		_, verified, err := d.readAt(ctx, existing.Request.Key, client.ObjectKeyFromObject(&object))
+		existing, historical, err := d.Decode(object, nil)
 		if err != nil {
 			return fmt.Errorf("cannot account for native journal %q: %w", object.Name, err)
 		}
-		if verified.Request.Runtime.ClassBinding.UID != record.Request.Runtime.ClassBinding.UID || verified.Observation.State == sdk.AllocationDeleted {
-			continue
-		}
-		suspended := verified.Operation == "suspend"
-		if ledger == nil {
-			if suspended {
-				return fmt.Errorf("suspended occupancy journal is missing while retained lifecycle evidence remains")
-			}
-			continue
-		}
-		// A workspace's current journal owns its occupancy while suspended and
-		// until a resumed successor first reaches Ready; archived records are
-		// superseded by it.
-		current := journalKey(verified.Request.Key).Name
-		if object.Name == current && (suspended || verified.SuspendedReservation) && ledger.Data["workspace-"+string(verified.Request.Key.WorkspaceUID)] != current {
-			return fmt.Errorf("suspended occupancy ledger is missing retained workspace %q", verified.Request.Key.Name)
+		suspended := existing.Operation == kit.OperationSuspend
+		switch {
+		case existing.Request.Runtime.ClassBinding.UID != record.Request.Runtime.ClassBinding.UID || existing.Observation.State == sdk.AllocationDeleted:
+		case ledger == nil && suspended:
+			return errors.New("suspended occupancy journal is missing while retained lifecycle evidence remains")
+		case ledger == nil || historical || !suspended && !existing.SuspendedReservation:
+			// A workspace's current journal owns its occupancy while suspended
+			// and until a resumed successor first reaches Ready.
+		case ledger.Data[occupantKey(existing.Request.Key)] != object.Name:
+			return fmt.Errorf("suspended occupancy ledger is missing retained workspace %q", existing.Request.Key.Name)
 		}
 	}
 	return nil
 }
+
 func (d *Lifecycle) releaseSuspended(ctx context.Context, record *journalRecord) error {
 	if record.MaxSuspended == nil {
 		return nil
 	}
-	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-		cm := &corev1.ConfigMap{}
-		if err := d.client.Get(ctx, retentionKey(record), cm); err != nil {
-			if apierrors.IsNotFound(err) {
-				return nil
-			}
+	return kit.Retry(func() error {
+		cm, err := d.retentionLedger(ctx, record)
+		if err != nil || cm == nil {
 			return err
 		}
-		if cm.Labels[providerLabel] != string(record.Request.Key.ProviderUID) || cm.Labels["substrate.workspace.orka.ai/class-uid"] != string(record.Request.Runtime.ClassBinding.UID) {
-			return sdk.ErrStaleIdentity
-		}
-		delete(cm.Data, "workspace-"+string(record.Request.Key.WorkspaceUID))
-		return d.client.Update(ctx, cm)
+		delete(cm.Data, occupantKey(record.Request.Key))
+		return d.Client.Update(ctx, cm)
 	})
 }

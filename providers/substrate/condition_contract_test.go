@@ -3,11 +3,14 @@ package substrate
 import (
 	"context"
 	"errors"
-	pb "github.com/orka-agents/orka-workspace/providers/substrate/nativepb"
-	"google.golang.org/grpc"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
+
+	pb "github.com/orka-agents/orka-workspace/providers/substrate/nativepb"
+	"google.golang.org/grpc"
 
 	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
 	sdk "github.com/orka-agents/orka-workspace/sdk"
@@ -215,12 +218,12 @@ func TestProviderConditionFinalizedRejectsInvalidCleanupDisposition(t *testing.T
 	}
 	assertConditionContract(t, f, metav1.ConditionFalse, metav1.ConditionTrue)
 	driver := f.lifecycle(f.client)
-	cm, record, err := driver.read(t.Context(), f.request.Key)
+	cm, record, err := driver.Read(t.Context(), f.request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
 	record.Observation.Disposition.Compute = api.DispositionActive
-	if err := driver.save(t.Context(), cm, record); err != nil {
+	if err := driver.Save(t.Context(), cm, record); err != nil {
 		t.Fatal(err)
 	}
 	// A terminal state label alone cannot establish cleanup or compute absence.
@@ -243,7 +246,7 @@ func TestProviderConditionErrorsWithdrawMilestonesWithoutClaimingAbsence(t *test
 					t.Fatal(err)
 				}
 			}
-			wrapped := &conditionUnavailableClient{Client: f.client, journal: journalKey(f.request.Key)}
+			wrapped := &conditionUnavailableClient{Client: f.client, journal: format.Key(f.request.Key)}
 			if _, err := f.reconciler(wrapped).Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(workspace)}); err == nil {
 				t.Fatal("backend outage was hidden")
 			}
@@ -252,7 +255,7 @@ func TestProviderConditionErrorsWithdrawMilestonesWithoutClaimingAbsence(t *test
 				t.Fatal("observation failure lost the fence or asserted startup/termination")
 			}
 			provisioned := sdk.FindCondition(workspace.Status.Conditions, string(api.ConditionWorkspaceProvisioned))
-			if provisioned.Reason != providerOperationFailedReason || !strings.HasSuffix(provisioned.Message, ": allocation observation unavailable") {
+			if provisioned.Reason != kit.ReasonOperationFailed || !strings.HasSuffix(provisioned.Message, ": allocation observation unavailable") {
 				t.Fatalf("backend outage cause is not visible in status: %+v", provisioned)
 			}
 			if sdk.ConditionIsTrue(workspace.Status.Conditions, string(api.ConditionWorkspaceDataPlaneReady)) {
@@ -287,15 +290,5 @@ func waitForConditionReady(t *testing.T, f conditionContractFixture) {
 	t.Helper()
 	if sdk.ConditionIsTrue(conditionContractWorkspace(t, f).Status.Conditions, string(api.ConditionWorkspaceDataPlaneReady)) {
 		t.Fatal("unassigned native worker claimed data-plane readiness")
-	}
-}
-
-func TestOperationFailureCauseIsOneBoundedLine(t *testing.T) {
-	if got := operationFailureCause(errors.New("first line\n\tsecond   line")); got != "first line second line" {
-		t.Fatalf("cause was not collapsed to one line: %q", got)
-	}
-	got := []rune(operationFailureCause(errors.New(strings.Repeat("é", 2*maxOperationFailureCauseRunes))))
-	if len(got) != maxOperationFailureCauseRunes || got[len(got)-1] != '…' {
-		t.Fatalf("cause was not bounded to %d runes: %d", maxOperationFailureCauseRunes, len(got))
 	}
 }

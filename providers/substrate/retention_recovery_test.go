@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
+
 	pb "github.com/orka-agents/orka-workspace/providers/substrate/nativepb"
 	sdk "github.com/orka-agents/orka-workspace/sdk"
 	corev1 "k8s.io/api/core/v1"
@@ -18,17 +20,17 @@ func TestMissingRetentionLedgerRejectsUnreadableJournalBeforeCapture(t *testing.
 			c, native, request := fixture(t, true)
 			request = cappedRequest(t, c, request, 1)
 			first := ready(t, c, native, request)
-			_, record, err := driver(c, native).read(t.Context(), request.Key)
+			_, record, err := driver(c, native).Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
-			object := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: request.Key.Namespace, Name: "substrate-workspace-unrecoverable", Labels: map[string]string{providerLabel: string(request.Key.ProviderUID)}}, Data: map[string]string{journalDataKey: "{"}}
+			object := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: request.Key.Namespace, Name: "substrate-workspace-unrecoverable", Labels: map[string]string{providerLabel: string(request.Key.ProviderUID)}}, Data: map[string]string{kit.JournalDataKey: "{"}}
 			switch corruption {
 			case "missing record":
 				object.Name = "substrate-history-unrecoverable"
 				object.Data = nil
 			case "oversized record":
-				object.Data[journalDataKey] = strings.Repeat(" ", MaxJournalBytes+1)
+				object.Data[kit.JournalDataKey] = strings.Repeat(" ", kit.MaxJournalBytes+1)
 			case "unknown version", "invalid identity":
 				copy := *record
 				copy.Operation = "suspend"
@@ -39,7 +41,7 @@ func TestMissingRetentionLedgerRejectsUnreadableJournalBeforeCapture(t *testing.
 				if err != nil {
 					t.Fatal(err)
 				}
-				object.Data[journalDataKey] = string(raw)
+				object.Data[kit.JournalDataKey] = string(raw)
 			case "record at other name":
 				object.Name = "unrecoverable-provider-record"
 			}
@@ -55,7 +57,7 @@ func TestMissingRetentionLedgerRejectsUnreadableJournalBeforeCapture(t *testing.
 			if err := c.Get(t.Context(), retentionKey(record), &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
 				t.Fatalf("failed occupancy accounting created a new ledger: %v", err)
 			}
-			_, after, err := driver(c, native).read(t.Context(), request.Key)
+			_, after, err := driver(c, native).Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -89,7 +91,7 @@ func TestResetRetentionLedgerCannotAdmitPastRetainedOccupants(t *testing.T) {
 			retired(t, c, native, request, first.Identity, true)
 			second := restoreRequest(t, c, request, nil)
 			secondReady := ready(t, c, native, second)
-			_, record, err := driver(c, native).read(t.Context(), request.Key)
+			_, record, err := driver(c, native).Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -165,7 +167,7 @@ func TestResetRetentionLedgerKeepsUnfinishedResumeReservation(t *testing.T) {
 		t.Fatalf("resume unexpectedly finished in one step: state=%q err=%v", observed.State, err)
 	}
 	native.registering = false
-	_, record, err := driver(c, native).read(t.Context(), request.Key)
+	_, record, err := driver(c, native).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,7 +191,7 @@ func TestResetRetentionLedgerKeepsUnfinishedResumeReservation(t *testing.T) {
 		worker.Status.State = pb.WorkerState_WORKER_STATE_ACTIVE
 	}
 	ready(t, c, native, next)
-	_, record, err = driver(c, native).read(t.Context(), request.Key)
+	_, record, err = driver(c, native).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}

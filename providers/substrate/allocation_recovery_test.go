@@ -3,6 +3,7 @@ package substrate
 import (
 	"testing"
 
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
 	sdk "github.com/orka-agents/orka-workspace/sdk"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -70,7 +71,7 @@ func TestCheckpointImportRejectsChangedSourceWorkerSpecification(t *testing.T) {
 func TestLostJournalCatalogReferenceWaitsForNativeCollection(t *testing.T) {
 	c, native, request, _ := suspendedSource(t)
 	d := driver(c, native)
-	_, record, err := d.read(t.Context(), request.Key)
+	_, record, err := d.Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,11 +80,11 @@ func TestLostJournalCatalogReferenceWaitsForNativeCollection(t *testing.T) {
 	record.CheckpointCatalog, record.InheritedCatalog = nil, nil
 	completed := false
 	for range 10 {
-		complete, err := d.releaseRecordArtifacts(t.Context(), record)
-		if err != nil {
+		err := d.releaseArtifacts(t.Context(), record)
+		if kit.Settled(err) != nil {
 			t.Fatal(err)
 		}
-		if complete {
+		if err == nil {
 			if len(native.tags) != 0 || len(native.templates) != 1 {
 				t.Fatal("cleanup completed before native data and its restore template were collected")
 			}

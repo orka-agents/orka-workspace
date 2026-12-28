@@ -48,7 +48,7 @@ func TestAmbiguousActorCreateWithAbsentUnknownLifetimeNeverReplays(t *testing.T)
 			if _, err := d.EnsureAllocation(t.Context(), request); status.Code(err) != codes.Unavailable {
 				t.Fatalf("fixture did not lose the create response: %v", err)
 			}
-			_, record, err := d.read(t.Context(), request.Key)
+			_, record, err := d.Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}

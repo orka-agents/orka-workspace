@@ -164,7 +164,7 @@ func (d *Lifecycle) observePod(ctx context.Context, record *journalRecord) error
 	if client.IgnoreNotFound(err) != nil {
 		return err
 	}
-	record.Observation = record.Pending()
+	record.Observation = record.Withdrawn()
 	if err != nil || record.Pod.UID == "" || pod.DeletionTimestamp != nil || net.ParseIP(pod.Status.PodIP) == nil || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
 		return nil
 	}

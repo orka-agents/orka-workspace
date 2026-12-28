@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
+
 	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
 	pb "github.com/orka-agents/orka-workspace/providers/substrate/nativepb"
 	sdk "github.com/orka-agents/orka-workspace/sdk"
@@ -62,7 +64,7 @@ func holdBeforeBoot(t *testing.T, c client.Client, native *nativeFixture, reques
 	for range 4 {
 		_, _ = driver(c, native).EnsureAllocation(t.Context(), request)
 	}
-	cm, record, err := driver(c, native).read(t.Context(), request.Key)
+	cm, record, err := driver(c, native).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +126,7 @@ func TestNativeRejectsLegacyNetworkPolicyShapeBeforeEffects(t *testing.T) {
 func TestNativeTemplatePinsDataOnlyGoldenDisabledAcrossServerDefaults(t *testing.T) {
 	c, native, request := fixture(t, true)
 	ready(t, c, native, request)
-	_, record, err := driver(c, native).read(t.Context(), request.Key)
+	_, record, err := driver(c, native).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +234,7 @@ func TestFreshActorHoldingAnySnapshotIsNeverResumed(t *testing.T) {
 	if _, err := driver(c, native).EnsureAllocation(t.Context(), request); err == nil {
 		t.Fatal("expected lost Actor creation response")
 	}
-	_, record, err := driver(c, native).read(t.Context(), request.Key)
+	_, record, err := driver(c, native).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -259,7 +261,7 @@ func TestPrivateWorkerWithForeignAssignmentIsNeverResumed(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	_, record, err := driver(c, native).read(t.Context(), request.Key)
+	_, record, err := driver(c, native).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,20 +294,20 @@ func TestSuspensionRejectsSnapshotsThatAreNotDataOnly(t *testing.T) {
 func TestLegacyV010ProviderStateFailsClosedWithClearCondition(t *testing.T) {
 	c, native, request := fixture(t, false)
 	ready(t, c, native, request)
-	cm, _, err := driver(c, native).read(t.Context(), request.Key)
+	cm, _, err := driver(c, native).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cm.Data[journalDataKey] = strings.Replace(cm.Data[journalDataKey], `"version":"`+journalVersion+`"`, `"version":"`+legacyJournalVersion+`"`, 1)
+	cm.Data[kit.JournalDataKey] = strings.Replace(cm.Data[kit.JournalDataKey], `"version":"`+journalVersion+`"`, `"version":"`+legacyJournalVersion+`"`, 1)
 	if err := c.Update(t.Context(), cm); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := driver(c, native).read(t.Context(), request.Key); !errors.Is(err, errLegacyNativeState) {
+	if _, _, err := driver(c, native).Read(t.Context(), request.Key); !errors.Is(err, errLegacyNativeState) {
 		t.Fatalf("legacy journal was not rejected: %v", err)
 	}
 	boots := native.boots
 	r := &ExecutionWorkspaceReconciler{Client: c, Control: native, Config: Config{RouterEndpoint: fixtureRouter}}
-	if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: clientKey(request.Key)}); !errors.Is(err, errLegacyNativeState) {
+	if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: kit.WorkspaceKey(request.Key)}); !errors.Is(err, errLegacyNativeState) {
 		t.Fatalf("reconcile adopted legacy state: %v", err)
 	}
 	workspace := bindingWorkspace(t, c, request.Key)

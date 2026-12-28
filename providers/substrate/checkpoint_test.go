@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
 	pb "github.com/orka-agents/orka-workspace/providers/substrate/nativepb"
 	sdk "github.com/orka-agents/orka-workspace/sdk"
 	corev1 "k8s.io/api/core/v1"
@@ -27,7 +28,7 @@ func suspendedSource(t *testing.T) (client.Client, *nativeFixture, sdk.WorkloadR
 	first := ready(t, c, native, request)
 	stopped := retired(t, c, native, request, first.Identity, true)
 	w := &api.ExecutionWorkspace{}
-	if err := c.Get(t.Context(), clientKey(request.Key), w); err != nil {
+	if err := c.Get(t.Context(), kit.WorkspaceKey(request.Key), w); err != nil {
 		t.Fatal(err)
 	}
 	w.Spec.DesiredState = api.ExecutionWorkspaceDesiredSuspended
@@ -78,7 +79,7 @@ func exportReady(t *testing.T, c client.Client, native *nativeFixture, cp *api.E
 func restoreRequest(t *testing.T, c client.Client, source sdk.WorkloadRequest, cp *api.ExecutionWorkspaceCheckpoint) sdk.WorkloadRequest {
 	t.Helper()
 	w := &api.ExecutionWorkspace{}
-	if err := c.Get(t.Context(), clientKey(source.Key), w); err != nil {
+	if err := c.Get(t.Context(), kit.WorkspaceKey(source.Key), w); err != nil {
 		t.Fatal(err)
 	}
 	w = w.DeepCopy()
@@ -155,7 +156,7 @@ func TestCheckpointExportSurvivesSourceDeletionAndTransfersBeforeColdBoot(t *tes
 	if first.Identity.InstanceID == stopped.Identity.InstanceID || native.boots != 2 {
 		t.Fatal("checkpoint import did not cold boot a fresh Actor")
 	}
-	_, record, err := driver(c, native).read(t.Context(), request.Key)
+	_, record, err := driver(c, native).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -307,7 +308,7 @@ func TestCheckpointExportDoesNotInterruptWorkAndRequiresExplicitRecovery(t *test
 		t.Run(fmt.Sprintf("recover=%v", recover), func(t *testing.T) {
 			c, native, source, _ := suspendedSource(t)
 			w := &api.ExecutionWorkspace{}
-			if err := c.Get(t.Context(), clientKey(source.Key), w); err != nil {
+			if err := c.Get(t.Context(), kit.WorkspaceKey(source.Key), w); err != nil {
 				t.Fatal(err)
 			}
 			w.Spec.DesiredState = api.ExecutionWorkspaceDesiredReady
@@ -393,7 +394,7 @@ func TestNativeWorkerSelectorsDoNotUnionAcrossSharedPool(t *testing.T) {
 		identity sdk.InstanceIdentity
 		foreign  sdk.InstanceIdentity
 	}{{source, first.Identity, second.Identity}, {secondRequest, second.Identity, first.Identity}} {
-		_, record, err := driver(c, native).read(t.Context(), item.request.Key)
+		_, record, err := driver(c, native).Read(t.Context(), item.request.Key)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -413,7 +414,7 @@ func TestNativeWorkerForeignLabelsAndCapacityBlockReadinessAndTeardown(t *testin
 		t.Run(change, func(t *testing.T) {
 			c, native, request := fixture(t, true)
 			first := ready(t, c, native, request)
-			_, record, err := driver(c, native).read(t.Context(), request.Key)
+			_, record, err := driver(c, native).Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}

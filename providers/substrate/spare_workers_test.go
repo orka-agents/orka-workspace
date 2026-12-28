@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
+
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
 	profile "github.com/orka-agents/orka-workspace/providers/substrate/api/v1alpha1"
@@ -120,7 +122,7 @@ func countingClient(c client.Client, calls *poolCalls, update func(context.Conte
 
 func requireSpareUsed(t *testing.T, c client.Client, native *nativeFixture, key sdk.AllocationKey, spare string) *journalRecord {
 	t.Helper()
-	cm, record, err := driver(c, native).read(t.Context(), key)
+	cm, record, err := driver(c, native).Read(t.Context(), key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +144,7 @@ func requireSpareUsed(t *testing.T, c client.Client, native *nativeFixture, key 
 
 func requireFresh(t *testing.T, c client.Client, native *nativeFixture, key sdk.AllocationKey) *journalRecord {
 	t.Helper()
-	_, record, err := driver(c, native).read(t.Context(), key)
+	_, record, err := driver(c, native).Read(t.Context(), key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,10 +174,7 @@ func TestSpareAnnotationDoesNotChangeProfileHash(t *testing.T) {
 	c, native, request := fixture(t, false)
 	setSpareAnnotation(t, c, "2")
 	// The admitted binding froze the hash before the annotation existed.
-	record, err := newRecord(request)
-	if err != nil {
-		t.Fatal(err)
-	}
+	record := newRecord(request)
 	if err := driver(c, native).resolveProfile(t.Context(), record); err != nil {
 		t.Fatal(err)
 	}
@@ -380,11 +379,11 @@ func TestSpareWorkerAbsentAnnotationLeavesAllocationUnchanged(t *testing.T) {
 			if calls.spareLists != 0 || calls.updates != 0 || calls.creates != 1 {
 				t.Fatalf("allocation calls = %+v, want only the fresh pool create", calls)
 			}
-			cm, record, err := driver(c, native).read(t.Context(), request.Key)
+			cm, record, err := driver(c, native).Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if strings.Contains(cm.Data[journalDataKey], "spareWorker") || record.RuntimePool.Name != record.Actor.Name+"-workers" {
+			if strings.Contains(cm.Data[kit.JournalDataKey], "spareWorker") || record.RuntimePool.Name != record.Actor.Name+"-workers" {
 				t.Fatal("journal changed without spares")
 			}
 			pool, _ := getPool(t, c, record.RuntimePool.Name)
@@ -405,10 +404,7 @@ func TestSpareWorkerReplenisherKeepsCountAndCollectsStaleSpares(t *testing.T) {
 	}
 	// Each spare is exactly the pool an allocation would create, but with
 	// spare birth labels and nothing that selects it.
-	record, err := newRecord(request)
-	if err != nil {
-		t.Fatal(err)
-	}
+	record := newRecord(request)
 	if err := driver(c, native).resolveProfile(t.Context(), record); err != nil {
 		t.Fatal(err)
 	}
@@ -417,7 +413,7 @@ func TestSpareWorkerReplenisherKeepsCountAndCollectsStaleSpares(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if actual, _ := poolSpecDigest(&pool); actual != digest(expected) {
+		if actual, _ := poolSpecDigest(&pool); actual != kit.Digest(expected) {
 			t.Fatal("spare specification differs from the allocation's private pool")
 		}
 		if pool.GetLabels()["selected"] != "" || len(pool.GetOwnerReferences()) != 0 || pool.GetNamespace() != record.Placement.Namespace {
@@ -528,7 +524,7 @@ func TestSpareWorkerClaimCrashRecoveryIsJournalAuthoritative(t *testing.T) {
 		if _, err := driver(lossy, native).EnsureAllocation(t.Context(), request); err == nil {
 			t.Fatal("expected the lost journal write")
 		}
-		_, record, err := driver(c, native).read(t.Context(), request.Key)
+		_, record, err := driver(c, native).Read(t.Context(), request.Key)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -572,7 +568,7 @@ func TestSpareWorkerClaimCrashRecoveryIsJournalAuthoritative(t *testing.T) {
 			t.Fatal("orphaned claim was not collected")
 		}
 		ready(t, c, native, other)
-		_, held, err := driver(c, native).read(t.Context(), other.Key)
+		_, held, err := driver(c, native).Read(t.Context(), other.Key)
 		if err != nil || held.SpareWorker == nil {
 			t.Fatalf("second allocation did not claim a spare: %v", err)
 		}
@@ -605,12 +601,12 @@ func TestSpareWorkerClaimCrashRecoveryIsJournalAuthoritative(t *testing.T) {
 		if _, err := driver(unavailable, native).EnsureAllocation(t.Context(), request); err == nil {
 			t.Fatal("expected an unresolved claim")
 		}
-		_, record, err := driver(c, native).read(t.Context(), request.Key)
+		_, record, err := driver(c, native).Read(t.Context(), request.Key)
 		if err != nil || record.SpareWorker == nil || !record.SpareWorker.ClaimIssued {
 			t.Fatalf("claim intent was not journaled: %v", err)
 		}
 		retired(t, c, native, request, record.Observation.Identity, false)
-		_, record, err = driver(c, native).read(t.Context(), request.Key)
+		_, record, err = driver(c, native).Read(t.Context(), request.Key)
 		if err != nil || !record.SpareWorker.Released || record.RuntimePool.UID != "" {
 			t.Fatalf("retirement did not release the unproven claim: %v", err)
 		}
@@ -651,7 +647,7 @@ func TestSpareWorkerJournalValidation(t *testing.T) {
 	setSpareAnnotation(t, c, "1")
 	sweep(t, c, native)
 	ready(t, c, native, request)
-	cm, record, err := driver(c, native).read(t.Context(), request.Key)
+	cm, record, err := driver(c, native).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -670,15 +666,15 @@ func TestSpareWorkerJournalValidation(t *testing.T) {
 			t.Fatal(err)
 		}
 		tampered := cm.DeepCopy()
-		tampered.Data[journalDataKey] = string(data)
+		tampered.Data[kit.JournalDataKey] = string(data)
 		if err := c.Update(t.Context(), tampered); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := driver(c, native).read(t.Context(), request.Key); !errors.Is(err, sdk.ErrStaleIdentity) {
+		if _, _, err := driver(c, native).Read(t.Context(), request.Key); !errors.Is(err, sdk.ErrStaleIdentity) {
 			t.Fatalf("%s: journal accepted: %v", name, err)
 		}
 		restored := tampered.DeepCopy()
-		restored.Data[journalDataKey] = cm.Data[journalDataKey]
+		restored.Data[kit.JournalDataKey] = cm.Data[kit.JournalDataKey]
 		if err := c.Update(t.Context(), restored); err != nil {
 			t.Fatal(err)
 		}

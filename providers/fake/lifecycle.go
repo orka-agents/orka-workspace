@@ -31,7 +31,7 @@ type journalRecord struct {
 	CreateIssued bool              `json:"createIssued,omitempty"`
 }
 
-type journal = kit.Journal[journalRecord, *journalRecord]
+type store = kit.Journal[journalRecord, *journalRecord]
 
 var format = kit.Format[journalRecord, *journalRecord]{
 	Controller: FakeWorkspaceControllerName,
@@ -51,7 +51,7 @@ var format = kit.Format[journalRecord, *journalRecord]{
 	Upgrade:  disclaimCoreCredentials,
 }
 
-func journals(c client.Client) journal { return journal{Client: c, Format: format} }
+func journals(c client.Client) store { return store{Client: c, Format: format} }
 
 func validateJournalRecord(record *journalRecord) error {
 	if err := record.Request.Validate(); err != nil {
@@ -81,14 +81,14 @@ func disclaimCoreCredentials(record *journalRecord) {
 // Lifecycle requires an uncached client. Pod mode receives only public
 // configuration, never bootstrap credentials.
 type Lifecycle struct {
-	journal
+	store
 	kit.NoLiveEffects
 }
 
 var _ kit.Driver = (*Lifecycle)(nil)
 
 // New returns a lifecycle over a durable store.
-func New(c client.Client) *Lifecycle { return &Lifecycle{journal: journals(c)} }
+func New(c client.Client) *Lifecycle { return &Lifecycle{store: journals(c)} }
 
 func newRecord(request sdk.WorkloadRequest, allocation string) *journalRecord {
 	record := &journalRecord{Record: kit.NewRecord(journalVersion, request, allocation, "fake-"+kit.RandomID())}
@@ -230,7 +230,7 @@ func (d *Lifecycle) retire(ctx context.Context, cm *corev1.ConfigMap, record *jo
 		}
 	}
 	record.Operation = operation
-	record.Observation = record.Pending()
+	record.Observation = record.Withdrawn()
 	if err := d.Save(ctx, cm, record); err != nil || record.Pod == nil {
 		return err
 	}

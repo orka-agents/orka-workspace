@@ -495,10 +495,11 @@ func failureCause(err error) string {
 // Reconcile runs a pass for a provider that only polls.
 func (r *Workspaces) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	progress, err := r.Pass(ctx, req.NamespacedName)
-	return ctrl.Result{RequeueAfter: progress.recheck()}, err
+	return ctrl.Result{RequeueAfter: progress.Recheck()}, err
 }
 
-func (p Progress) recheck() time.Duration {
+// Recheck is how soon a workspace needs another pass without an event.
+func (p Progress) Recheck() time.Duration {
 	switch p {
 	case Waiting:
 		return time.Second

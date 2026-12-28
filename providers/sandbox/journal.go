@@ -60,7 +60,7 @@ type journalRecord struct {
 	ResumePrepared       bool                                  `json:"resumePrepared,omitempty"`
 }
 
-type journal = kit.Journal[journalRecord, *journalRecord]
+type store = kit.Journal[journalRecord, *journalRecord]
 
 var format = kit.Format[journalRecord, *journalRecord]{
 	Controller: ControllerName,
@@ -77,7 +77,7 @@ var format = kit.Format[journalRecord, *journalRecord]{
 	Evidence: proveNoAnchor,
 }
 
-func journals(c client.Client) journal { return journal{Client: c, Format: format} }
+func journals(c client.Client) store { return store{Client: c, Format: format} }
 
 func selector(key sdk.AllocationKey) map[string]string {
 	return map[string]string{ownershipLabel: string(key.WorkspaceUID), providerLabel: string(key.ProviderUID)}
@@ -155,11 +155,11 @@ func (r *journalRecord) sandboxReference() objectReference {
 // Lifecycle uses an uncached client. Every native mutation follows durable
 // intent, and all identity records survive until workspace finalization.
 type Lifecycle struct {
-	journal
+	store
 	kit.NoLiveEffects
 }
 
 var _ kit.Driver = (*Lifecycle)(nil)
 
 // New returns a lifecycle over a durable store.
-func New(c client.Client) *Lifecycle { return &Lifecycle{journal: journals(c)} }
+func New(c client.Client) *Lifecycle { return &Lifecycle{store: journals(c)} }

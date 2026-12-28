@@ -3,9 +3,12 @@
 package kit
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
+
+	sdk "github.com/orka-agents/orka-workspace/sdk"
 )
 
 func TestFailureCauseIsOneBoundedLine(t *testing.T) {
@@ -15,5 +18,28 @@ func TestFailureCauseIsOneBoundedLine(t *testing.T) {
 	got := []rune(failureCause(errors.New(strings.Repeat("é", 2*maxFailureCauseRunes))))
 	if len(got) != maxFailureCauseRunes || got[len(got)-1] != '…' {
 		t.Fatalf("cause was not bounded to %d runes: %d", maxFailureCauseRunes, len(got))
+	}
+}
+
+type recordedDriver struct {
+	Driver
+	record *Record
+}
+
+func (d recordedDriver) Recorded(context.Context, sdk.AllocationKey) (*Record, error) {
+	return d.record, nil
+}
+
+func TestFailureLookupRejectsAnotherInstanceJournal(t *testing.T) {
+	record := NewRecord("v1", sdk.WorkloadRequest{Sequence: 1}, "allocation", "instance")
+	record.Failure = "lost"
+	p := &pass{driver: recordedDriver{record: &record}, observed: record.Observation}
+	if p.readFailure(t.Context()); p.err != nil || p.failure != "lost" {
+		t.Fatalf("recorded failure = %q, %v", p.failure, p.err)
+	}
+	p = &pass{driver: recordedDriver{record: &record}, observed: record.Observation}
+	p.observed.Identity.InstanceID += "-other"
+	if p.readFailure(t.Context()); !errors.Is(p.err, sdk.ErrStaleIdentity) || p.failure != "" {
+		t.Fatalf("another instance's journal was trusted: %q, %v", p.failure, p.err)
 	}
 }

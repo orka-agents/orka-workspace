@@ -26,10 +26,7 @@ func TestNativeWorkingDirectoryPreservesLiteralCommandAndArguments(t *testing.T)
 	container.WorkingDir = workingDir
 	container.Command = []string{"/bin/sh", "-c", `printf '%s\n' "$PWD"; printf '%s\n' "$@"`, "working-directory-fixture"}
 	container.Args = []string{"literal argument", "`touch injected`", "${literal_argument}", "--option=value"}
-	record, err := newRecord(request)
-	if err != nil {
-		t.Fatal(err)
-	}
+	record := newRecord(request)
 	compiled, err := compileContainer(record)
 	if err != nil {
 		t.Fatal(err)
@@ -66,10 +63,7 @@ func TestNativeMissingWorkingDirectoryDoesNotExecuteCommand(t *testing.T) {
 	container := &request.Runtime.Template.Spec.Containers[0]
 	container.WorkingDir = filepath.Join(t.TempDir(), "missing")
 	container.Command = []string{"/bin/sh", "-c", "printf 'unexpected-command-ran\\n'"}
-	record, err := newRecord(request)
-	if err != nil {
-		t.Fatal(err)
-	}
+	record := newRecord(request)
 	compiled, err := compileContainer(record)
 	if err != nil {
 		t.Fatal(err)
@@ -135,7 +129,7 @@ func TestNativeRequestsCoveredByBookedActorLimits(t *testing.T) {
 			t.Fatal(err)
 		}
 		ready(t, c, native, request)
-		_, record, err := driver(c, native).read(t.Context(), request.Key)
+		_, record, err := driver(c, native).Read(t.Context(), request.Key)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -173,7 +167,7 @@ func TestNativeProcessIntentPreservesDurableMountWithoutPodScratch(t *testing.T)
 	if observed.Startup.Process == nil || observed.Startup.Pod != nil {
 		t.Fatal("native-process workload did not produce exact process evidence")
 	}
-	_, record, err := driver(c, native).read(t.Context(), request.Key)
+	_, record, err := driver(c, native).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}

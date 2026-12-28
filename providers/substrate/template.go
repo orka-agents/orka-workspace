@@ -1,6 +1,7 @@
 package substrate
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math"
@@ -11,14 +12,14 @@ import (
 	"strings"
 
 	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
+	profile "github.com/orka-agents/orka-workspace/providers/substrate/api/v1alpha1"
 	pb "github.com/orka-agents/orka-workspace/providers/substrate/nativepb"
 	sdk "github.com/orka-agents/orka-workspace/sdk"
 	"google.golang.org/protobuf/proto"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -48,7 +49,19 @@ var egressTrustBundles = []string{"egress-mitm.ate.dev", "system-roots.ate.dev"}
 // Admitted runtimes cannot override these names.
 var egressTrustEnvironment = []string{"SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "AWS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "SSL_CERT_DIR"}
 
+// unsupportedEnvironment names Pod and core overrides that cannot be silently
+// discarded: native sessions use the supervisor defaults, and Actor identity
+// uses SystemInfo.
+var unsupportedEnvironment = []string{"ORKA_ACP_SESSION_BASE_DIR", "ORKA_ACP_MCP_BROKER_URL", "ORKA_ACP_POD_NAMESPACE"}
+
 func workerPoolAPIVersion() string { return "ate.dev/v1" }
+
+// features are the runtime features this backend can enforce. Credential
+// injection also needs a configured gateway credential provider.
+var features = []api.ExecutionWorkspaceFeature{
+	api.WorkspaceFeatureACPRuntime, api.WorkspaceFeatureNativeProcess, api.WorkspaceFeatureSuspend, api.WorkspaceFeatureCheckpoint,
+	api.WorkspaceFeatureRestore, api.WorkspaceFeatureEgressAllowlist, api.WorkspaceFeatureEgressCredentialInjection,
+}
 
 func validateRequest(request sdk.WorkloadRequest) error {
 	if err := request.Validate(); err != nil {
@@ -57,39 +70,102 @@ func validateRequest(request sdk.WorkloadRequest) error {
 	if request.Runtime == nil || len(request.Runtime.Template.Spec.Containers) != 1 || len(request.Runtime.Template.Spec.InitContainers) != 0 || request.Runtime.Template.Spec.RestartPolicy != corev1.RestartPolicyNever {
 		return fmt.Errorf("native runtime requires one supervisor and restartPolicy Never")
 	}
-	if err := validateNativeEgress(request.Runtime); err != nil {
-		return err
-	}
 	for _, feature := range request.Runtime.RequiredFeatures {
-		if feature != api.WorkspaceFeatureACPRuntime && feature != api.WorkspaceFeatureNativeProcess && feature != api.WorkspaceFeatureSuspend && feature != api.WorkspaceFeatureCheckpoint && feature != api.WorkspaceFeatureRestore && feature != api.WorkspaceFeatureEgressAllowlist && feature != api.WorkspaceFeatureEgressCredentialInjection {
+		if !slices.Contains(features, feature) {
 			return fmt.Errorf("native runtime feature %s is unsupported", feature)
 		}
 	}
-	return nil
+	return validateNativeEgress(request.Runtime)
+}
+
+// resolveProfile freezes everything a new record takes from its exact profile
+// and the operator infrastructure that profile names.
+func (d *Lifecycle) resolveProfile(ctx context.Context, record *journalRecord) error {
+	request := record.Request
+	object := &profile.SubstrateWorkspaceProfile{}
+	if err := kit.Parameters(ctx, d.Client, request, profile.GroupVersion.WithKind("SubstrateWorkspaceProfile"), object); err != nil {
+		return err
+	}
+	if err := object.Validate(); err != nil {
+		return err
+	}
+	ref, err := object.Spec.TemplateRef.Resolve(object.Namespace)
+	if err != nil {
+		return err
+	}
+	record.Atespace = ref.Namespace
+	record.SuspendEnabled = object.Spec.Suspend != nil
+	if object.Spec.Retention != nil {
+		record.MaxSuspended = object.Spec.Retention.MaxSuspendedWorkspaces
+	}
+	if !record.SuspendEnabled && slices.ContainsFunc(request.Runtime.RequiredFeatures, func(feature api.ExecutionWorkspaceFeature) bool {
+		return feature == api.WorkspaceFeatureSuspend || feature == api.WorkspaceFeatureCheckpoint || feature == api.WorkspaceFeatureRestore
+	}) {
+		return fmt.Errorf("requested Data lifecycle features require a DataOnly profile")
+	}
+	workspace, err := kit.Workspace(ctx, d.Client, request.Key)
+	if err != nil {
+		return err
+	}
+	if err := validateWorkspacePolicy(workspace, record); err != nil {
+		return err
+	}
+	source, err := d.compileTemplate(ctx, record, ref.Name)
+	if err != nil {
+		return err
+	}
+	// The spare count is a mutable annotation outside the profile hash; an
+	// invalid value disables spares and the replenisher reports it.
+	spares, _ := spareWorkerCount(object.Annotations)
+	return d.prepareRuntimePool(ctx, record, source, spares, object.UID)
+}
+
+// validateWorkspacePolicy bounds retained data. A workspace without a Session
+// still needs the DataOnly layout to restore a checkpoint; if it is ever
+// suspended nothing resumes it, so its expiry bounds that data instead.
+func validateWorkspacePolicy(workspace *api.ExecutionWorkspace, record *journalRecord) error {
+	lifecycle := workspace.Spec.Lifecycle
+	expires := lifecycle.MaxLifetime != nil && lifecycle.MaxLifetime.Duration > 0
+	idles := lifecycle.IdleTimeout != nil && lifecycle.IdleTimeout.Duration > 0
+	switch {
+	case !kit.AllDelete(lifecycle.DeletionPolicy):
+		return fmt.Errorf("native runtime requires delete disposition policy")
+	case !record.SuspendEnabled:
+		return nil
+	case workspace.Spec.Mode != api.ExecutionWorkspaceModeInteractive || !slices.Contains(lifecycle.AllowedOnDetach, api.WorkspaceOnDetachSuspend):
+		return fmt.Errorf("native suspension requires an interactive workspace that allows Suspend")
+	case !idles && !expires:
+		return fmt.Errorf("native suspension requires a positive retention expiry")
+	case record.MaxSuspended != nil && !expires:
+		return fmt.Errorf("suspended count cap requires a positive maxLifetime")
+	default:
+		return nil
+	}
 }
 
 func templateDigest(template *pb.ActorTemplate) (string, error) {
-	copy := proto.Clone(template).(*pb.ActorTemplate)
-	copy.Metadata = &pb.ResourceMetadata{Atespace: template.GetMetadata().GetAtespace(), Name: template.GetMetadata().GetName()}
-	copy.Status = nil
-	data, err := (proto.MarshalOptions{Deterministic: true}).Marshal(copy)
-	return digest(data), err
+	stable := proto.CloneOf(template)
+	stable.Metadata = &pb.ResourceMetadata{Atespace: template.GetMetadata().GetAtespace(), Name: template.GetMetadata().GetName()}
+	stable.Status = nil
+	return protoDigest(stable)
 }
 
-func (d *Lifecycle) compileTemplate(ctx context.Context, record *journalRecord, name string) error {
-	base, err := d.control.GetActorTemplate(ctx, &pb.GetActorTemplateRequest{ActorTemplate: &pb.ObjectRef{Atespace: record.Atespace, Name: name}})
+// compileTemplate derives the record's immutable template from the operator's
+// infrastructure template, and returns the operator pool it selects.
+func (d *Lifecycle) compileTemplate(ctx context.Context, record *journalRecord, name string) (*unstructured.Unstructured, error) {
+	base, err := d.template(ctx, record.Atespace, name)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if base.GetMetadata().GetUid() == "" {
-		return fmt.Errorf("native infrastructure requires an exact template identity")
+		return nil, fmt.Errorf("native infrastructure requires an exact template identity")
 	}
 	source, err := d.operatorPool(ctx, base)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	record.Placement = api.PodReference{Namespace: source.GetNamespace(), Name: source.GetName(), UID: source.GetUID()}
-	compiled := proto.Clone(base).(*pb.ActorTemplate)
+	compiled := proto.CloneOf(base)
 	compiled.Metadata = &pb.ResourceMetadata{Atespace: record.Atespace, Name: record.Template.Name}
 	compiled.Status = nil
 	// Every server-defaulted field is explicit so the immutable template digest
@@ -102,20 +178,18 @@ func (d *Lifecycle) compileTemplate(ctx context.Context, record *journalRecord, 
 	}
 	compiled.GoldenEgressPolicy = nil
 	for _, volume := range compiled.Volumes {
-		if volume.GetName() == durableVolumeName || volume.GetName() == identityVolumeName || volume.GetName() == egressTrustVolumeName {
-			return fmt.Errorf("native infrastructure uses a reserved runtime volume")
+		if slices.Contains([]string{durableVolumeName, identityVolumeName, egressTrustVolumeName}, volume.GetName()) {
+			return nil, fmt.Errorf("native infrastructure uses a reserved runtime volume")
 		}
 	}
 	container, err := compileContainer(record)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// gVisor applies limits to the entire Actor, not its individual containers.
-	resources, err := compileResources(base.GetResources(), record.Request.Runtime.Template.Spec.Containers[0].Resources)
-	if err != nil {
-		return err
+	if compiled.Resources, err = compileResources(base.GetResources(), record.Request.Runtime.Template.Spec.Containers[0].Resources); err != nil {
+		return nil, err
 	}
-	compiled.Resources = resources
 	if record.SuspendEnabled {
 		compiled.Volumes = append(compiled.Volumes, &pb.Volume{Name: durableVolumeName, DurableDir: &pb.DurableDirVolumeSource{}})
 	}
@@ -130,12 +204,8 @@ func (d *Lifecycle) compileTemplate(ctx context.Context, record *journalRecord, 
 		compiled.Volumes = append(compiled.Volumes, &pb.Volume{Name: egressTrustVolumeName, SystemInfo: &pb.SystemInfoVolumeSource{DataSources: []*pb.SystemInfoDataSource{{TrustBundle: &pb.TrustBundleDataSource{Names: slices.Clone(egressTrustBundles), Path: egressTrustFile}}}}})
 	}
 	compiled.Containers = []*pb.Container{container}
-	if err := validateDataOnlyTemplate(compiled); err != nil {
-		return err
-	}
 	record.TemplateSpec = compiled
-	record.Template.Digest, err = templateDigest(compiled)
-	return err
+	return source, validateDataOnlyTemplate(compiled)
 }
 
 // operatorPool returns the one operator WorkerPool the infrastructure
@@ -146,125 +216,104 @@ func (d *Lifecycle) operatorPool(ctx context.Context, base *pb.ActorTemplate) (*
 	if len(match) == 0 {
 		return nil, fmt.Errorf("native template must select exactly one WorkerPool")
 	}
-	pools := &unstructured.UnstructuredList{}
-	pools.SetAPIVersion(workerPoolAPIVersion())
-	pools.SetKind("WorkerPoolList")
-	if err := d.client.List(ctx, pools, client.MatchingLabels(match)); err != nil {
+	pools, err := d.workerPools(ctx, client.MatchingLabels(match))
+	if err != nil {
 		return nil, err
 	}
-	pools.Items = slices.DeleteFunc(pools.Items, func(pool unstructured.Unstructured) bool {
+	pools = slices.DeleteFunc(pools, func(pool *unstructured.Unstructured) bool {
 		_, allocation := pool.GetLabels()[workerAllocationLabel]
 		_, instance := pool.GetLabels()[workerInstanceLabel]
 		return allocation || instance
 	})
-	if len(pools.Items) != 1 || pools.Items[0].GetUID() == "" {
+	if len(pools) != 1 || pools[0].GetUID() == "" {
 		return nil, fmt.Errorf("native selector must identify one exact WorkerPool")
 	}
-	return &pools.Items[0], nil
+	return pools[0], nil
 }
 
 func compileContainer(record *journalRecord) (*pb.Container, error) {
-	if record.Request.Runtime.BootstrapPort != 80 {
+	runtime := record.Request.Runtime
+	pod, container := runtime.Template.Spec, runtime.Template.Spec.Containers[0]
+	if runtime.BootstrapPort != 80 {
 		return nil, fmt.Errorf("native runtime requires bootstrap port 80")
 	}
-	if record.Request.Runtime.Template.Spec.ActiveDeadlineSeconds != nil {
-		return nil, fmt.Errorf("native runtime active deadline is unsupported")
-	}
-	if err := validateNativeScheduling(record.Request.Runtime.Template.Spec); err != nil {
-		return nil, err
-	}
-	if err := validateNativePodRuntime(record.Request.Runtime.Template.Spec); err != nil {
-		return nil, err
-	}
-	seenVolume := false
-	for _, volume := range record.Request.Runtime.Template.Spec.Volumes {
-		if volume.EmptyDir != nil {
-			if volume.EmptyDir.SizeLimit != nil && !volume.EmptyDir.SizeLimit.IsZero() {
-				return nil, fmt.Errorf("native emptyDir quota for %s is unsupported", volume.Name)
-			}
-			return nil, fmt.Errorf("native emptyDir volume %s is unsupported", volume.Name)
+	for _, validate := range []func() error{
+		func() error { return validateNativeScheduling(pod) },
+		func() error { return validateNativePodRuntime(pod) },
+		func() error { return validateNativeVolumes(pod.Volumes, record.SuspendEnabled) },
+		func() error { return validateNativeContainerRuntime(container) },
+	} {
+		if err := validate(); err != nil {
+			return nil, err
 		}
-		if volume.Name != durableVolumeName || !record.SuspendEnabled || seenVolume || !reflect.DeepEqual(volume.VolumeSource, corev1.VolumeSource{}) {
-			return nil, fmt.Errorf("native runtime volume %s is unsupported", volume.Name)
-		}
-		seenVolume = true
-	}
-	container := record.Request.Runtime.Template.Spec.Containers[0]
-	if err := validateNativeContainerRuntime(container); err != nil {
-		return nil, err
 	}
 	if _, err := nativeBootstrapNonce(container.Env); err != nil {
 		return nil, err
 	}
-	securityContext, err := compileSecurityContext(record.Request.Runtime.Template.Spec.SecurityContext, container.SecurityContext)
+	securityContext, err := compileSecurityContext(pod.SecurityContext, container.SecurityContext)
 	if err != nil {
 		return nil, err
 	}
-	if len(container.Command) == 0 {
-		return nil, fmt.Errorf("native supervisor requires an explicit command")
+	environment, err := compileEnvironment(record, container.Env)
+	if err != nil {
+		return nil, err
 	}
-	for _, values := range [][]string{container.Command, container.Args} {
-		for _, value := range values {
-			if hasKubernetesExpansion(value) {
-				return nil, fmt.Errorf("native command/argument expansion is unsupported")
-			}
+	compiled := &pb.Container{Name: container.Name, Image: container.Image, Command: []string{"/bin/sh", "-ec"}, Env: environment, SecurityContext: securityContext, WakeupProbe: &pb.WakeupProbe{HttpGet: &pb.HttpGetAction{Path: "/v2/health", Port: 80}, TimeoutSeconds: 120}}
+	script := "chmod 0755 /; "
+	if record.SuspendEnabled {
+		if !hasEnv(environment, "ORKA_ACP_DURABLE_WORKSPACE_DIR", durableMountPath) || !hasEnv(environment, "ORKA_ACP_DURABLE_WORKSPACE_KEY", "shared") ||
+			!reflect.DeepEqual(container.VolumeMounts, []corev1.VolumeMount{{Name: durableVolumeName, MountPath: durableMountPath}}) {
+			return nil, fmt.Errorf("data-only native profile requires admitted durable workspace mount and environment")
 		}
+		script += "chmod 0711 /durable /durable/orka-workspace; "
+		compiled.VolumeMounts = append(compiled.VolumeMounts, &pb.VolumeMount{Name: durableVolumeName, MountPath: durableMountPath})
+	} else if len(container.VolumeMounts) != 0 {
+		return nil, fmt.Errorf("native mount %s is not supported", container.VolumeMounts[0].Name)
 	}
-	if container.WorkingDir != "" && (!path.IsAbs(container.WorkingDir) || strings.ContainsRune(container.WorkingDir, 0)) {
-		return nil, fmt.Errorf("native working directory must be an absolute path")
+	args := slices.Concat(container.Command, container.Args)
+	if container.WorkingDir != "" {
+		// The native DTO fixes cwd to /. Pass the admitted directory as data,
+		// then change cwd before exec without interpreting shell metacharacters.
+		script += `cd "$1" || exit "$?"; shift; `
+		args = slices.Insert(args, 0, container.WorkingDir)
 	}
-	args := []string{`chmod 0755 /; exec "$@"`, "orka-substrate-init"}
-	args = append(args, container.Command...)
-	args = append(args, container.Args...)
-	compiled := &pb.Container{Name: container.Name, Image: container.Image, Command: []string{"/bin/sh", "-ec"}, Args: args, WakeupProbe: &pb.WakeupProbe{HttpGet: &pb.HttpGetAction{Path: "/v2/health", Port: 80}, TimeoutSeconds: 120}, SecurityContext: securityContext}
+	compiled.Args = append([]string{script + `exec "$@"`, "orka-substrate-init"}, args...)
+	compiled.VolumeMounts = append(compiled.VolumeMounts, &pb.VolumeMount{Name: identityVolumeName, MountPath: identityMountPath})
+	if egressInterceptsTLS(record) {
+		compiled.VolumeMounts = append(compiled.VolumeMounts, &pb.VolumeMount{Name: egressTrustVolumeName, MountPath: egressTrustMountPath})
+	}
+	return compiled, nil
+}
+
+func hasEnv(environment []*pb.EnvVar, name, value string) bool {
+	return slices.ContainsFunc(environment, func(env *pb.EnvVar) bool { return env.GetName() == name && env.GetValue() == value })
+}
+
+// compileEnvironment resolves the admitted environment to literals. The native
+// DTO treats values literally, so Kubernetes expansions must be resolved
+// before admission to this backend.
+func compileEnvironment(record *journalRecord, environment []corev1.EnvVar) ([]*pb.EnvVar, error) {
+	var compiled []*pb.EnvVar
 	seen := map[string]bool{}
-	for _, env := range container.Env {
-		// The native DTO treats values literally. Kubernetes expands $(NAME)
-		// using earlier variables and reduces $$ escapes, so these expressions
-		// must be resolved before admission to this backend.
-		if hasKubernetesExpansion(env.Value) {
+	for _, env := range environment {
+		switch {
+		case env.Name == "" || seen[env.Name] || len(env.Name) > 256 || len(env.Value) > 32768:
+			return nil, fmt.Errorf("native environment is invalid")
+		case hasKubernetesExpansion(env.Value):
 			return nil, fmt.Errorf("native environment expansion for %s is unsupported", env.Name)
-		}
-		// Native sessions use the supervisor defaults, and Actor identity uses
-		// SystemInfo. These Pod/Core overrides cannot be silently discarded.
-		if env.Name == "ORKA_ACP_SESSION_BASE_DIR" || env.Name == "ORKA_ACP_MCP_BROKER_URL" || env.Name == "ORKA_ACP_POD_NAMESPACE" {
+		case slices.Contains(unsupportedEnvironment, env.Name):
 			return nil, fmt.Errorf("native runtime environment %s is unsupported", env.Name)
-		}
-		if slices.Contains(egressTrustEnvironment, env.Name) {
+		case slices.Contains(egressTrustEnvironment, env.Name):
 			return nil, fmt.Errorf("native runtime environment %s conflicts with egress gateway trust", env.Name)
-		}
-		if env.Name == "ORKA_ACP_LISTEN_ADDRESS" && (env.Value != ":80" || env.ValueFrom != nil) {
+		case env.Name == "ORKA_ACP_LISTEN_ADDRESS" && (env.Value != ":80" || env.ValueFrom != nil):
 			return nil, fmt.Errorf("native runtime listener must be literal :80")
 		}
-		if env.Name == "" || seen[env.Name] || len(env.Name) > 256 || len(env.Value) > 32768 {
-			return nil, fmt.Errorf("native environment is invalid")
-		}
 		seen[env.Name] = true
-		value := env.Value
-		if env.ValueFrom != nil {
-			remaining := env.ValueFrom.DeepCopy()
-			remaining.FieldRef = nil
-			if env.Value != "" || env.ValueFrom.FieldRef == nil || !reflect.DeepEqual(remaining, &corev1.EnvVarSource{}) {
-				return nil, fmt.Errorf("native environment must be literal or an admitted identity field")
-			}
-			if env.ValueFrom.FieldRef.APIVersion != "" && env.ValueFrom.FieldRef.APIVersion != "v1" {
-				return nil, fmt.Errorf("native downward field API version is unsupported")
-			}
-			switch env.ValueFrom.FieldRef.FieldPath {
-			case "metadata.uid":
-				value = record.Observation.Identity.InstanceID
-			case "metadata.name":
-				value = record.Actor.Name
-			case "metadata.namespace":
-				value = record.Request.Runtime.Template.Namespace
-				if value == "" {
-					value = record.Request.Key.Namespace
-				}
-			default:
-				return nil, fmt.Errorf("native downward field is unsupported")
-			}
+		value, err := compileEnvValue(record, env)
+		if err != nil {
+			return nil, err
 		}
-		compiled.Env = append(compiled.Env, &pb.EnvVar{Name: env.Name, Value: value})
+		compiled = append(compiled, &pb.EnvVar{Name: env.Name, Value: value})
 	}
 	intercepts := egressInterceptsTLS(record)
 	if intercepts {
@@ -273,43 +322,56 @@ func compileContainer(record *journalRecord) (*pb.Container, error) {
 			if name == "SSL_CERT_DIR" {
 				value = egressTrustMountPath
 			}
-			compiled.Env = append(compiled.Env, &pb.EnvVar{Name: name, Value: value})
+			compiled = append(compiled, &pb.EnvVar{Name: name, Value: value})
 		}
 	}
-	if len(compiled.Env) > maxNativeEnvironment {
-		if intercepts {
-			return nil, fmt.Errorf("native environment exceeds the upstream limit of %d with the egress trust variables HTTPS interception requires", maxNativeEnvironment)
-		}
-		return nil, fmt.Errorf("native environment exceeds upstream limit")
+	if len(compiled) <= maxNativeEnvironment {
+		return compiled, nil
 	}
-	if record.SuspendEnabled {
-		if !slices.ContainsFunc(compiled.Env, func(e *pb.EnvVar) bool {
-			return e.Name == "ORKA_ACP_DURABLE_WORKSPACE_DIR" && e.Value == durableMountPath
-		}) || !slices.ContainsFunc(compiled.Env, func(e *pb.EnvVar) bool {
-			return e.Name == "ORKA_ACP_DURABLE_WORKSPACE_KEY" && e.Value == "shared"
-		}) || len(container.VolumeMounts) != 1 || !reflect.DeepEqual(container.VolumeMounts[0], corev1.VolumeMount{Name: durableVolumeName, MountPath: durableMountPath}) {
-			return nil, fmt.Errorf("data-only native profile requires admitted durable workspace mount and environment")
-		}
-		compiled.Args[0] = `chmod 0755 /; chmod 0711 /durable /durable/orka-workspace; exec "$@"`
-		compiled.VolumeMounts = append(compiled.VolumeMounts, &pb.VolumeMount{Name: durableVolumeName, MountPath: durableMountPath})
-	}
-	for _, mount := range container.VolumeMounts {
-		if mount.Name == durableVolumeName && record.SuspendEnabled {
-			continue
-		}
-		return nil, fmt.Errorf("native mount %s is not supported", mount.Name)
-	}
-	if container.WorkingDir != "" {
-		// The native DTO fixes cwd to /. Pass the admitted directory as data,
-		// then change cwd before exec without interpreting shell metacharacters.
-		compiled.Args[0] = strings.TrimSuffix(compiled.Args[0], `exec "$@"`) + `cd "$1" || exit "$?"; shift; exec "$@"`
-		compiled.Args = slices.Insert(compiled.Args, 2, container.WorkingDir)
-	}
-	compiled.VolumeMounts = append(compiled.VolumeMounts, &pb.VolumeMount{Name: identityVolumeName, MountPath: identityMountPath})
 	if intercepts {
-		compiled.VolumeMounts = append(compiled.VolumeMounts, &pb.VolumeMount{Name: egressTrustVolumeName, MountPath: egressTrustMountPath})
+		return nil, fmt.Errorf("native environment exceeds the upstream limit of %d with the egress trust variables HTTPS interception requires", maxNativeEnvironment)
 	}
-	return compiled, nil
+	return nil, fmt.Errorf("native environment exceeds upstream limit")
+}
+
+// compileEnvValue resolves the downward identity fields a native Actor has.
+func compileEnvValue(record *journalRecord, env corev1.EnvVar) (string, error) {
+	if env.ValueFrom == nil {
+		return env.Value, nil
+	}
+	field := env.ValueFrom.FieldRef
+	if env.Value != "" || field == nil || !reflect.DeepEqual(env.ValueFrom, &corev1.EnvVarSource{FieldRef: field}) {
+		return "", fmt.Errorf("native environment must be literal or an admitted identity field")
+	}
+	if field.APIVersion != "" && field.APIVersion != "v1" {
+		return "", fmt.Errorf("native downward field API version is unsupported")
+	}
+	switch field.FieldPath {
+	case "metadata.uid":
+		return record.Observation.Identity.InstanceID, nil
+	case "metadata.name":
+		return record.Actor.Name, nil
+	case "metadata.namespace":
+		return kit.RuntimeNamespace(record.Request), nil
+	default:
+		return "", fmt.Errorf("native downward field is unsupported")
+	}
+}
+
+func validateNativeVolumes(volumes []corev1.Volume, durable bool) error {
+	seen := false
+	for _, volume := range volumes {
+		switch {
+		case volume.EmptyDir != nil && volume.EmptyDir.SizeLimit != nil && !volume.EmptyDir.SizeLimit.IsZero():
+			return fmt.Errorf("native emptyDir quota for %s is unsupported", volume.Name)
+		case volume.EmptyDir != nil:
+			return fmt.Errorf("native emptyDir volume %s is unsupported", volume.Name)
+		case volume.Name != durableVolumeName || !durable || seen || !reflect.DeepEqual(volume.VolumeSource, corev1.VolumeSource{}):
+			return fmt.Errorf("native runtime volume %s is unsupported", volume.Name)
+		}
+		seen = true
+	}
+	return nil
 }
 
 // maxNativeEnvironment is the upstream bound on one container's environment.
@@ -349,6 +411,9 @@ func nativeBootstrapNonce(env []corev1.EnvVar) (string, error) {
 }
 
 func validateNativePodRuntime(pod corev1.PodSpec) error {
+	if pod.ActiveDeadlineSeconds != nil {
+		return fmt.Errorf("native runtime active deadline is unsupported")
+	}
 	if pod.TerminationGracePeriodSeconds != nil || pod.DNSPolicy != "" || pod.DNSConfig != nil ||
 		pod.ServiceAccountName != "" || pod.DeprecatedServiceAccount != "" ||
 		pod.HostNetwork || pod.HostPID || pod.HostIPC || pod.ShareProcessNamespace != nil && *pod.ShareProcessNamespace ||
@@ -361,6 +426,15 @@ func validateNativePodRuntime(pod corev1.PodSpec) error {
 }
 
 func validateNativeContainerRuntime(container corev1.Container) error {
+	if len(container.Command) == 0 {
+		return fmt.Errorf("native supervisor requires an explicit command")
+	}
+	if slices.ContainsFunc(slices.Concat(container.Command, container.Args), hasKubernetesExpansion) {
+		return fmt.Errorf("native command/argument expansion is unsupported")
+	}
+	if container.WorkingDir != "" && (!path.IsAbs(container.WorkingDir) || strings.ContainsRune(container.WorkingDir, 0)) {
+		return fmt.Errorf("native working directory must be an absolute path")
+	}
 	if container.StartupProbe != nil || container.ReadinessProbe != nil || container.LivenessProbe != nil {
 		return fmt.Errorf("native runtime Kubernetes probes are unsupported")
 	}
@@ -406,83 +480,56 @@ func validateNativeScheduling(pod corev1.PodSpec) error {
 // changes. Accept explicit constraints matching those defaults, and reject any
 // other supplied setting instead of silently discarding it.
 func compileSecurityContext(podContext *corev1.PodSecurityContext, containerContext *corev1.SecurityContext) (*pb.SecurityContext, error) {
-	var user, group *int64
-	if podContext != nil {
-		user, group = podContext.RunAsUser, podContext.RunAsGroup
-	}
-	if containerContext != nil {
-		if containerContext.RunAsUser != nil {
-			user = containerContext.RunAsUser
-		}
-		if containerContext.RunAsGroup != nil {
-			group = containerContext.RunAsGroup
-		}
-	}
-	// The native OCI builder always starts UID/GID 0. An omitted Kubernetes
-	// identity can instead select the image USER, which cannot be honored here.
-	if user == nil || group == nil {
+	pod, container := *cmp.Or(podContext, &corev1.PodSecurityContext{}), *cmp.Or(containerContext, &corev1.SecurityContext{})
+	// An omitted Kubernetes identity can select the image USER, which cannot be
+	// honored here.
+	if cmp.Or(container.RunAsUser, pod.RunAsUser) == nil || cmp.Or(container.RunAsGroup, pod.RunAsGroup) == nil {
 		return nil, fmt.Errorf("native process requires explicit effective UID/GID 0")
 	}
-	validateIdentity := func(user, group *int64, nonRoot *bool) error {
-		if user != nil && *user != 0 || group != nil && *group != 0 || nonRoot != nil && *nonRoot {
-			return fmt.Errorf("native process requires UID/GID 0 and cannot require non-root")
-		}
-		return nil
-	}
-	if podContext != nil {
-		if err := validateIdentity(podContext.RunAsUser, podContext.RunAsGroup, podContext.RunAsNonRoot); err != nil {
-			return nil, err
-		}
-		remaining := podContext.DeepCopy()
-		remaining.RunAsUser, remaining.RunAsGroup, remaining.RunAsNonRoot = nil, nil, nil
-		if !reflect.DeepEqual(remaining, &corev1.PodSecurityContext{}) {
-			return nil, fmt.Errorf("native pod security context contains unsupported settings")
+	for _, id := range []*int64{pod.RunAsUser, pod.RunAsGroup, container.RunAsUser, container.RunAsGroup} {
+		if id != nil && *id != 0 {
+			return nil, fmt.Errorf("native process requires UID/GID 0")
 		}
 	}
-	if containerContext == nil {
+	for _, denied := range []*bool{pod.RunAsNonRoot, container.RunAsNonRoot, container.Privileged, container.ReadOnlyRootFilesystem} {
+		if denied != nil && *denied {
+			return nil, fmt.Errorf("native process cannot require non-root, privilege or a read-only root filesystem")
+		}
+	}
+	capabilities := container.Capabilities
+	pod.RunAsUser, pod.RunAsGroup, pod.RunAsNonRoot = nil, nil, nil
+	container.RunAsUser, container.RunAsGroup, container.RunAsNonRoot = nil, nil, nil
+	container.Privileged, container.ReadOnlyRootFilesystem, container.Capabilities = nil, nil, nil
+	if !reflect.DeepEqual(pod, corev1.PodSecurityContext{}) || !reflect.DeepEqual(container, corev1.SecurityContext{}) {
+		return nil, fmt.Errorf("native security context contains unsupported settings")
+	}
+	if capabilities == nil {
 		return nil, nil
 	}
-	if err := validateIdentity(containerContext.RunAsUser, containerContext.RunAsGroup, containerContext.RunAsNonRoot); err != nil {
+	add, err := compileCapabilities(capabilities.Add, false)
+	if err != nil {
 		return nil, err
 	}
-	if containerContext.Privileged != nil && *containerContext.Privileged {
-		return nil, fmt.Errorf("native privileged process is unsupported")
+	drop, err := compileCapabilities(capabilities.Drop, true)
+	if err != nil {
+		return nil, err
 	}
-	if containerContext.ReadOnlyRootFilesystem != nil && *containerContext.ReadOnlyRootFilesystem {
-		return nil, fmt.Errorf("native read-only root filesystem is unsupported")
+	return &pb.SecurityContext{Capabilities: &pb.Capabilities{Add: add, Drop: drop}}, nil
+}
+
+func compileCapabilities(values []corev1.Capability, allowAll bool) ([]string, error) {
+	if len(values) > 64 {
+		return nil, fmt.Errorf("native capabilities exceed the upstream limit")
 	}
-	remaining := containerContext.DeepCopy()
-	remaining.RunAsUser, remaining.RunAsGroup, remaining.RunAsNonRoot = nil, nil, nil
-	remaining.Privileged, remaining.ReadOnlyRootFilesystem, remaining.Capabilities = nil, nil, nil
-	if !reflect.DeepEqual(remaining, &corev1.SecurityContext{}) {
-		return nil, fmt.Errorf("native container security context contains unsupported settings")
-	}
-	if containerContext.Capabilities == nil {
-		return nil, nil
-	}
-	compiled := &pb.SecurityContext{Capabilities: &pb.Capabilities{}}
-	for _, list := range []struct {
-		values []corev1.Capability
-		target *[]string
-		drop   bool
-	}{
-		{values: containerContext.Capabilities.Add, target: &compiled.Capabilities.Add},
-		{values: containerContext.Capabilities.Drop, target: &compiled.Capabilities.Drop, drop: true},
-	} {
-		if len(list.values) > 64 {
-			return nil, fmt.Errorf("native capabilities exceed the upstream limit")
+	var out []string
+	for _, capability := range values {
+		name := string(capability)
+		if name == "ALL" && !allowAll || len(name) > 63 || strings.HasPrefix(name, "CAP_") || !nativeCapabilityName.MatchString(name) || slices.Contains(out, name) {
+			return nil, fmt.Errorf("native capability %s is unsupported", name)
 		}
-		seen := map[string]bool{}
-		for _, capability := range list.values {
-			name := string(capability)
-			if name == "ALL" && !list.drop || len(name) > 63 || strings.HasPrefix(name, "CAP_") || !nativeCapabilityName.MatchString(name) || seen[name] {
-				return nil, fmt.Errorf("native capability %s is unsupported", name)
-			}
-			seen[name] = true
-			*list.target = append(*list.target, name)
-		}
+		out = append(out, name)
 	}
-	return compiled, nil
+	return out, nil
 }
 
 var nativeCapabilityName = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
@@ -493,20 +540,16 @@ var nativeCapabilityName = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
 // worker sized for exactly this Actor.
 func compileResources(base *pb.ResourceRequirements, requirements corev1.ResourceRequirements) (*pb.ResourceRequirements, error) {
 	for name, quantity := range requirements.Requests {
-		if name != corev1.ResourceCPU && name != corev1.ResourceMemory {
-			return nil, fmt.Errorf("native resource request %s is unsupported", name)
-		}
-		if quantity.Sign() < 0 {
-			return nil, fmt.Errorf("native resource request must not be negative")
-		}
-		if quantity.IsZero() {
-			continue
-		}
-		limit, bounded := requirements.Limits[name]
 		// The native scheduler reserves the full Actor limit. This covers a
 		// smaller request without inventing an unadmitted maximum for request-
 		// only resources, which the pinned backend cannot represent.
-		if !bounded || limit.Cmp(quantity) < 0 {
+		limit, bounded := requirements.Limits[name]
+		switch {
+		case name != corev1.ResourceCPU && name != corev1.ResourceMemory:
+			return nil, fmt.Errorf("native resource request %s is unsupported", name)
+		case quantity.Sign() < 0:
+			return nil, fmt.Errorf("native resource request must not be negative")
+		case !quantity.IsZero() && (!bounded || limit.Cmp(quantity) < 0):
 			return nil, fmt.Errorf("native resource request %s requires an admitted limit at least as large", name)
 		}
 	}
@@ -542,48 +585,42 @@ func compileResources(base *pb.ResourceRequirements, requirements corev1.Resourc
 
 func (d *Lifecycle) verifyPlacement(ctx context.Context, record *journalRecord) error {
 	pool := poolObject()
-	if err := d.client.Get(ctx, client.ObjectKey{Namespace: record.Placement.Namespace, Name: record.Placement.Name}, pool); err != nil {
+	if err := d.Client.Get(ctx, client.ObjectKey{Namespace: record.Placement.Namespace, Name: record.Placement.Name}, pool); err != nil {
 		return err
 	}
-	if pool.GetUID() != record.Placement.UID || pool.GetDeletionTimestamp() != nil {
-		return sdk.ErrStaleIdentity
-	}
-	if len(record.SourceSelector) == 0 {
+	if pool.GetUID() != record.Placement.UID || pool.GetDeletionTimestamp() != nil || len(record.SourceSelector) == 0 {
 		return sdk.ErrStaleIdentity
 	}
 	for key, value := range record.SourceSelector {
-		if key == workerAllocationLabel || key == workerInstanceLabel {
-			return sdk.ErrStaleIdentity
-		}
-		if pool.GetLabels()[key] != value {
+		if key == workerAllocationLabel || key == workerInstanceLabel || pool.GetLabels()[key] != value {
 			return sdk.ErrStaleIdentity
 		}
 	}
 	return nil
 }
 
-func compatibleRestore(previous, next *pb.ActorTemplate) bool {
-	normalize := func(input *pb.ActorTemplate) *pb.ActorTemplate {
-		out := proto.Clone(input).(*pb.ActorTemplate)
-		out.Metadata = nil
-		out.Status = nil
-		if out.WorkerSelector != nil {
-			delete(out.WorkerSelector.MatchLabels, workerAllocationLabel)
-			delete(out.WorkerSelector.MatchLabels, workerInstanceLabel)
-		}
-		for _, container := range out.Containers {
-			for _, env := range container.Env {
-				switch env.Name {
-				case "ORKA_ACP_POD_UID", "ORKA_ACP_POD_NAME", "ORKA_ACP_CREDENTIAL_BOOTSTRAP_NONCE", "ORKA_ACP_CREDENTIAL_BOOTSTRAP_PUBLIC_KEY", "ORKA_ACP_RUNTIME_POOL_UID", "ORKA_ACP_RUNTIME_POOL_GENERATION", "ORKA_ACP_CONTROLLER_EPOCH", "ORKA_ACP_PROVIDER_TOKEN_GENERATION":
-					env.Value = ""
-				}
-			}
-		}
-		return out
-	}
-	return proto.Equal(normalize(previous), normalize(next))
+// rotatedEnvironment changes with every bootstrap and never affects retained
+// data.
+var rotatedEnvironment = []string{
+	"ORKA_ACP_POD_UID", "ORKA_ACP_POD_NAME", "ORKA_ACP_CREDENTIAL_BOOTSTRAP_NONCE", "ORKA_ACP_CREDENTIAL_BOOTSTRAP_PUBLIC_KEY",
+	"ORKA_ACP_RUNTIME_POOL_UID", "ORKA_ACP_RUNTIME_POOL_GENERATION", "ORKA_ACP_CONTROLLER_EPOCH", "ORKA_ACP_PROVIDER_TOKEN_GENERATION",
 }
 
-func anchorOwner(record *journalRecord) metav1.OwnerReference {
-	return metav1.OwnerReference{APIVersion: "v1", Kind: "ConfigMap", Name: record.Anchor.Name, UID: types.UID(record.Anchor.UID)}
+func compatibleRestore(previous, next *pb.ActorTemplate) bool {
+	return proto.Equal(restoreShape(previous), restoreShape(next))
+}
+
+func restoreShape(template *pb.ActorTemplate) *pb.ActorTemplate {
+	out := proto.CloneOf(template)
+	out.Metadata, out.Status = nil, nil
+	delete(out.GetWorkerSelector().GetMatchLabels(), workerAllocationLabel)
+	delete(out.GetWorkerSelector().GetMatchLabels(), workerInstanceLabel)
+	for _, container := range out.GetContainers() {
+		for _, env := range container.GetEnv() {
+			if slices.Contains(rotatedEnvironment, env.GetName()) {
+				env.Value = ""
+			}
+		}
+	}
+	return out
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
 	sdk "github.com/orka-agents/orka-workspace/sdk"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -108,23 +109,30 @@ func workerSource(record *journalRecord) string {
 }
 
 func readyTimingValues(record *journalRecord) []any {
-	t := &record.Timing
-	start := allocationStart(record)
+	t, start := &record.Timing, allocationStart(record)
 	values := append(timingSubject(record), "path", allocationPath(record), "workerSource", workerSource(record))
-	values = phase(values, "workerPoolMs", start, t.WorkerPoolCreatedAt)
-	values = phase(values, "workerActiveMs", t.WorkerPoolCreatedAt, t.WorkerActiveAt)
-	values = phase(values, "templateCreateMs", t.WorkerPoolCreatedAt, t.TemplateCreatedAt)
-	values = phase(values, "actorCreateMs", t.TemplateCreatedAt, t.ActorCreatedAt)
-	values = phase(values, "templateUpdateMs", t.ActorCreatedAt, t.TemplateUpdateObservedAt)
-	values = phase(values, "workerToResumeMs", t.WorkerActiveAt, t.ResumeIssuedAt)
-	values = phase(values, "resumeToChallengeMs", t.ResumeIssuedAt, t.ChallengeObservedAt)
-	values = phase(values, "challengeToReadyMs", t.ChallengeObservedAt, t.ReadyAt)
-	return phase(values, "totalMs", start, t.ReadyAt)
+	for _, bound := range []struct {
+		key      string
+		from, to *metav1.MicroTime
+	}{
+		{"workerPoolMs", start, t.WorkerPoolCreatedAt},
+		{"workerActiveMs", t.WorkerPoolCreatedAt, t.WorkerActiveAt},
+		{"templateCreateMs", t.WorkerPoolCreatedAt, t.TemplateCreatedAt},
+		{"actorCreateMs", t.TemplateCreatedAt, t.ActorCreatedAt},
+		{"templateUpdateMs", t.ActorCreatedAt, t.TemplateUpdateObservedAt},
+		{"workerToResumeMs", t.WorkerActiveAt, t.ResumeIssuedAt},
+		{"resumeToChallengeMs", t.ResumeIssuedAt, t.ChallengeObservedAt},
+		{"challengeToReadyMs", t.ChallengeObservedAt, t.ReadyAt},
+		{"totalMs", start, t.ReadyAt},
+	} {
+		values = phase(values, bound.key, bound.from, bound.to)
+	}
+	return values
 }
 
 func stoppedTimingValues(record *journalRecord) []any {
 	t := &record.Timing
-	values := append(timingSubject(record), "operation", record.Operation)
+	values := append(timingSubject(record), "operation", string(record.Operation))
 	values = phase(values, "suspendMs", t.SuspendIssuedAt, t.SuspendedObservedAt)
 	tagCompleted := t.TagCompletedAt
 	// A recovered checkpoint, or one captured before this journal recorded
@@ -141,7 +149,7 @@ func stoppedTimingValues(record *journalRecord) []any {
 	// A suspension tears its worker down after the Tag completes; a stop does
 	// so as soon as retirement starts.
 	teardownStart := t.RetirementStartedAt
-	if record.Operation == "suspend" {
+	if record.Operation == kit.OperationSuspend {
 		teardownStart = tagCompleted
 	}
 	values = phase(values, "workerTeardownMs", teardownStart, t.WorkerAbsentAt)

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
+
 	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
 	pb "github.com/orka-agents/orka-workspace/providers/substrate/nativepb"
 	sdk "github.com/orka-agents/orka-workspace/sdk"
@@ -39,7 +41,7 @@ func (c *retirementCreateControl) CreateActor(context.Context, *pb.CreateActorRe
 }
 
 func (c *retirementCreateControl) DeleteActorTemplate(ctx context.Context, request *pb.DeleteActorTemplateRequest, options ...grpc.CallOption) (*pb.ActorTemplate, error) {
-	_, saved, err := driver(c.client, c.nativeFixture).read(ctx, c.key)
+	_, saved, err := driver(c.client, c.nativeFixture).Read(ctx, c.key)
 	if err != nil {
 		return nil, err
 	}
@@ -88,9 +90,9 @@ func interruptedResourceCreate(t *testing.T, resource, failure string) (client.C
 			return nil
 		},
 		Update: func(ctx context.Context, inner client.WithWatch, object client.Object, options ...client.UpdateOption) error {
-			if cm, ok := object.(*corev1.ConfigMap); ok && cm.Data[journalDataKey] != "" && failure == "UID save" && !failed {
+			if cm, ok := object.(*corev1.ConfigMap); ok && cm.Data[kit.JournalDataKey] != "" && failure == "UID save" && !failed {
 				var record journalRecord
-				if err := json.Unmarshal([]byte(cm.Data[journalDataKey]), &record); err != nil {
+				if err := json.Unmarshal([]byte(cm.Data[kit.JournalDataKey]), &record); err != nil {
 					return err
 				}
 				if interruptedResource(&record, resource).UID != "" {
@@ -111,7 +113,7 @@ func interruptedResourceCreate(t *testing.T, resource, failure string) (client.C
 	if !failed && !(resource == "template" && failure == "create response" && native.failAfter == "") {
 		t.Fatal("failure did not reach the selected resource")
 	}
-	_, record, err := driver(c, native).read(t.Context(), request.Key)
+	_, record, err := driver(c, native).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +151,7 @@ func TestLostCreatedResourceCancellationFullReconcile(t *testing.T) {
 						return nil
 					},
 					Delete: func(ctx context.Context, inner client.WithWatch, object client.Object, options ...client.DeleteOption) error {
-						_, saved, err := driver(c, native).read(ctx, request.Key)
+						_, saved, err := driver(c, native).Read(ctx, request.Key)
 						if err != nil {
 							return err
 						}
@@ -191,7 +193,7 @@ func TestLostCreatedResourceCancellationFullReconcile(t *testing.T) {
 				if workspace.Status.Allocation == nil || workspace.Status.Allocation.State != sdk.AllocationDeleted || workspace.Status.Allocation.Identity != record.Observation.Identity || workspace.Status.Allocation.Startup != nil || workspace.Status.Disposition == nil {
 					t.Fatalf("cancellation stranded the allocation: %#v", workspace.Status.Allocation)
 				}
-				_, saved, err := driver(c, native).read(t.Context(), request.Key)
+				_, saved, err := driver(c, native).Read(t.Context(), request.Key)
 				if err != nil || interruptedResource(saved, resource).UID == "" {
 					t.Fatalf("retirement did not persist the recovered lifetime: %v", err)
 				}
@@ -267,9 +269,9 @@ func TestLostCreatedResourceRetirementFailsClosed(t *testing.T) {
 				failUIDSave := mutation == "UID save"
 				wrapped := interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
 					Update: func(ctx context.Context, inner client.WithWatch, object client.Object, options ...client.UpdateOption) error {
-						if cm, ok := object.(*corev1.ConfigMap); ok && failUIDSave && cm.Data[journalDataKey] != "" {
+						if cm, ok := object.(*corev1.ConfigMap); ok && failUIDSave && cm.Data[kit.JournalDataKey] != "" {
 							var saved journalRecord
-							if err := json.Unmarshal([]byte(cm.Data[journalDataKey]), &saved); err != nil {
+							if err := json.Unmarshal([]byte(cm.Data[kit.JournalDataKey]), &saved); err != nil {
 								return err
 							}
 							if interruptedResource(&saved, resource).UID != "" {
@@ -291,7 +293,7 @@ func TestLostCreatedResourceRetirementFailsClosed(t *testing.T) {
 						t.Fatalf("unexpected retirement failure: %v", err)
 					}
 				}
-				_, saved, err := driver(c, native).read(t.Context(), request.Key)
+				_, saved, err := driver(c, native).Read(t.Context(), request.Key)
 				if err != nil || failures == 0 || interruptedResource(saved, resource).UID != "" || saved.Observation.State == sdk.AllocationDeleted || native.boots != 0 {
 					t.Fatalf("unresolved resource was accepted as retired: %v", err)
 				}
@@ -316,7 +318,7 @@ func TestLostCreatedResourceRetirementFailsClosed(t *testing.T) {
 							break
 						}
 					}
-					_, saved, err := driver(c, native).read(t.Context(), request.Key)
+					_, saved, err := driver(c, native).Read(t.Context(), request.Key)
 					if err != nil || workspace.Status.State != api.ExecutionWorkspaceStateDeleted || interruptedResource(saved, resource).UID == "" || native.boots != 0 {
 						t.Fatalf("UID save retry did not retire the original allocation: %v", err)
 					}

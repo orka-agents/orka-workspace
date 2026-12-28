@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
 	pb "github.com/orka-agents/orka-workspace/providers/substrate/nativepb"
 	sdk "github.com/orka-agents/orka-workspace/sdk"
 	"google.golang.org/protobuf/proto"
@@ -129,7 +130,7 @@ func TestNativeAppliesCredentialEffectsBeforeResume(t *testing.T) {
 			break
 		}
 	}
-	_, record, err := d.read(t.Context(), request.Key)
+	_, record, err := d.Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +160,7 @@ func TestNativeAppliesCredentialEffectsBeforeResume(t *testing.T) {
 	if rules := native.egress[record.Atespace+"/"+record.Actor.Name].GetRules(); len(rules) != 0 {
 		t.Fatalf("withdrawn credential configuration left gateway effects applied: %v", rules)
 	}
-	if _, revoked, err := d.read(t.Context(), request.Key); err != nil || !revoked.EgressDenyAll {
+	if _, revoked, err := d.Read(t.Context(), request.Key); err != nil || !revoked.EgressDenyAll {
 		t.Fatalf("revocation was not journaled: %v", err)
 	}
 }
@@ -184,7 +185,7 @@ func TestReconcilerRevokesWithdrawnCredentialInjectionWhenObservationFails(t *te
 			break
 		}
 	}
-	_, record, err := d.read(t.Context(), request.Key)
+	_, record, err := d.Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,7 +199,7 @@ func TestReconcilerRevokesWithdrawnCredentialInjectionWhenObservationFails(t *te
 	if rules := native.egress[actor].GetRules(); len(rules) != 0 {
 		t.Fatalf("reconciliation after withdrawal left gateway credential effects: %v", rules)
 	}
-	if _, revoked, err := d.read(t.Context(), request.Key); err != nil || !revoked.EgressDenyAll {
+	if _, revoked, err := d.Read(t.Context(), request.Key); err != nil || !revoked.EgressDenyAll {
 		t.Fatalf("revocation was not journaled: %v", err)
 	}
 }
@@ -223,7 +224,7 @@ func TestReconcilerRevokesCredentialsInvalidatedByReservedHeaders(t *testing.T) 
 			break
 		}
 	}
-	cm, record, err := d.read(t.Context(), request.Key)
+	cm, record, err := d.Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +233,7 @@ func TestReconcilerRevokesCredentialsInvalidatedByReservedHeaders(t *testing.T) 
 		t.Fatal("fixture did not apply credential effects")
 	}
 	record.Request.Runtime.Egress.Rules[1].ReplaceHeaders[0].Header = "X-Forwarded-Port"
-	if err := d.save(t.Context(), cm, record); err != nil {
+	if err := d.Save(t.Context(), cm, record); err != nil {
 		t.Fatal(err)
 	}
 	r := &ExecutionWorkspaceReconciler{Client: c, Control: native, Config: credentialConfig()}
@@ -262,7 +263,7 @@ func TestRevocationNeverReappliesCredentialRules(t *testing.T) {
 			break
 		}
 	}
-	cm, record, err := d.read(t.Context(), request.Key)
+	cm, record, err := d.Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,10 +274,10 @@ func TestRevocationNeverReappliesCredentialRules(t *testing.T) {
 	if _, compileErr := compileEgressPolicy(record.Atespace, request.Key.Namespace, record.Request.Runtime.Egress, credentialConfig()); compileErr != nil {
 		t.Fatalf("fixture must still compile: %v", compileErr)
 	}
-	if err := d.save(t.Context(), cm, record); err != nil {
+	if err := d.Save(t.Context(), cm, record); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.revokeWithdrawnEgressCredentials(t.Context(), request.Key); err == nil {
+	if err := d.RevokeWithdrawn(t.Context(), request.Key); err == nil {
 		t.Fatal("revocation reported success without denying egress")
 	}
 	if rules := native.egress[actor].GetRules(); len(rules) != 0 {
@@ -308,7 +309,7 @@ func TestReconcilerRevokesWithdrawnCredentialInjectionWithoutAdmission(t *testin
 			break
 		}
 	}
-	_, record, err := d.read(t.Context(), request.Key)
+	_, record, err := d.Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -317,14 +318,14 @@ func TestReconcilerRevokesWithdrawnCredentialInjectionWithoutAdmission(t *testin
 		t.Fatal("fixture did not apply credential effects")
 	}
 	workspace := bindingWorkspace(t, c, request.Key)
-	if workspace.Spec.DesiredState != api.ExecutionWorkspaceDesiredReady || workspace.Spec.Retirement != nil || workspaceHasMaintenanceIntent(workspace) {
+	if workspace.Spec.DesiredState != api.ExecutionWorkspaceDesiredReady || workspace.Spec.Retirement != nil || kit.Retiring(workspace) {
 		t.Fatal("fixture must have no maintenance intent")
 	}
 	sdk.SetCondition(&workspace.Status.Conditions, metav1.Condition{Type: string(api.ConditionWorkspaceAdmitted), Status: metav1.ConditionFalse, Reason: string(api.ReasonProgressing), ObservedGeneration: workspace.Generation})
 	if err := c.Status().Update(t.Context(), workspace); err != nil {
 		t.Fatal(err)
 	}
-	if workspaceCurrentlyAdmittedByCore(bindingWorkspace(t, c, request.Key)) {
+	if kit.CurrentlyAdmitted(bindingWorkspace(t, c, request.Key)) {
 		t.Fatal("fixture must not be admitted")
 	}
 	before := bindingWorkspace(t, c, request.Key)
@@ -368,7 +369,7 @@ func readyCredentialAllocation(t *testing.T) (client.Client, *nativeFixture, sdk
 			break
 		}
 	}
-	_, record, err := d.read(t.Context(), request.Key)
+	_, record, err := d.Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -383,11 +384,11 @@ func readyCredentialAllocation(t *testing.T) (client.Client, *nativeFixture, sdk
 // does: the Actor keeps running and its operation stays ensure.
 func timeOutBoot(t *testing.T, d *Lifecycle, key sdk.AllocationKey) {
 	t.Helper()
-	cm, record, err := d.read(t.Context(), key)
+	cm, record, err := d.Read(t.Context(), key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.fail(t.Context(), cm, record, "native allocation produced no process evidence within 6m0s"); err != nil {
+	if err := d.Fail(t.Context(), cm, record, "native allocation produced no process evidence within 6m0s"); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -437,7 +438,7 @@ func TestDisabledReconcilerRevokesWithdrawnCredentialsOfTimedOutActor(t *testing
 func TestFailedInstanceCleanupProceedsUnderWithdrawnCredentials(t *testing.T) {
 	c, native, request, d, _ := readyCredentialAllocation(t)
 	timeOutBoot(t, d, request.Key)
-	_, record, err := d.read(t.Context(), request.Key)
+	_, record, err := d.Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -457,7 +458,7 @@ func TestFailedInstanceCleanupProceedsUnderWithdrawnCredentials(t *testing.T) {
 			t.Fatalf("withdrawn credentials blocked authorized cleanup: %v", err)
 		}
 	}
-	if _, record, err = d.read(t.Context(), request.Key); err != nil || record.Operation != "stop" || record.Observation.State != sdk.AllocationStopped {
+	if _, record, err = d.Read(t.Context(), request.Key); err != nil || record.Operation != "stop" || record.Observation.State != sdk.AllocationStopped {
 		t.Fatalf("authorized cleanup did not stop the failed instance: %v, %v", err, record.Observation.State)
 	}
 }
@@ -469,7 +470,7 @@ func TestFailedInstanceCleanupProceedsUnderWithdrawnCredentials(t *testing.T) {
 // rules, and the Stop must still complete.
 func TestStalledRetirementRevokesWithdrawnCredentials(t *testing.T) {
 	c, native, request, d, actor := readyCredentialAllocation(t)
-	_, record, err := d.read(t.Context(), request.Key)
+	_, record, err := d.Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -488,7 +489,7 @@ func TestStalledRetirementRevokesWithdrawnCredentials(t *testing.T) {
 	for range 3 {
 		_, _ = configured.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(workspace)})
 	}
-	if _, record, err = d.read(t.Context(), request.Key); err != nil || record.Operation != "stop" || len(native.egress[actor].GetRules()) == 0 {
+	if _, record, err = d.Read(t.Context(), request.Key); err != nil || record.Operation != "stop" || len(native.egress[actor].GetRules()) == 0 {
 		t.Fatalf("fixture did not leave a stalled stop with credential effects: %v, %+v", err, record)
 	}
 
@@ -513,7 +514,7 @@ func TestStalledRetirementRevokesWithdrawnCredentials(t *testing.T) {
 			t.Fatalf("cleanup after a revoked stall failed: %v", err)
 		}
 	}
-	if _, record, err = d.read(t.Context(), request.Key); err != nil || record.Observation.State != sdk.AllocationStopped {
+	if _, record, err = d.Read(t.Context(), request.Key); err != nil || record.Observation.State != sdk.AllocationStopped {
 		t.Fatalf("stalled stop never completed: %v, %v", err, record.Observation.State)
 	}
 }
@@ -532,11 +533,11 @@ func bootingCredentialAllocation(t *testing.T) (client.Client, *nativeFixture, s
 	native.challengeUnavailable = true
 	for range 12 {
 		_, _ = d.EnsureAllocation(t.Context(), request)
-		if _, record, err := d.read(t.Context(), request.Key); err == nil && record.BootRequested {
+		if _, record, err := d.Read(t.Context(), request.Key); err == nil && record.BootRequested {
 			break
 		}
 	}
-	_, record, err := d.read(t.Context(), request.Key)
+	_, record, err := d.Read(t.Context(), request.Key)
 	if err != nil || !record.BootRequested || record.Observation.State == sdk.AllocationReady {
 		t.Fatalf("fixture did not leave a booted, unchallenged allocation: %v", err)
 	}
@@ -582,7 +583,7 @@ func TestDisabledReconcilerRevokesWithdrawnCredentialsOfBootingActor(t *testing.
 // credential effects must become deny-all even though cleanup reported an error.
 func TestFailingRetirementRevokesWithdrawnCredentials(t *testing.T) {
 	c, native, request, d, actor := readyCredentialAllocation(t)
-	_, record, err := d.read(t.Context(), request.Key)
+	_, record, err := d.Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -601,7 +602,7 @@ func TestFailingRetirementRevokesWithdrawnCredentials(t *testing.T) {
 	for range 3 {
 		_, _ = configured.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(workspace)})
 	}
-	if _, record, err = d.read(t.Context(), request.Key); err != nil || record.Operation != "stop" || len(native.egress[actor].GetRules()) == 0 {
+	if _, record, err = d.Read(t.Context(), request.Key); err != nil || record.Operation != "stop" || len(native.egress[actor].GetRules()) == 0 {
 		t.Fatalf("fixture did not leave a retiring Actor with credential effects: %v", err)
 	}
 	native.stallDelete, native.failDelete = false, true

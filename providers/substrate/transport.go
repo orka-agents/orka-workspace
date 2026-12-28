@@ -1,6 +1,7 @@
 package substrate
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -115,13 +116,9 @@ func Dial(c Config) (*grpc.ClientConn, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(c.CAFile)
+	roots, err := loadRoots(c.CAFile, "native control")
 	if err != nil {
-		return nil, fmt.Errorf("cannot read native control CA file")
-	}
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(data) {
-		return nil, fmt.Errorf("native control CA file contains no certificates")
+		return nil, err
 	}
 	config := &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}
 	if c.CertFile != "" {
@@ -140,6 +137,18 @@ func Dial(c Config) (*grpc.ClientConn, error) {
 		options = append(options, grpc.WithPerRPCCredentials(creds))
 	}
 	return grpc.NewClient(c.APIEndpoint, options...)
+}
+
+func loadRoots(path, purpose string) (*x509.CertPool, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read %s CA file", purpose)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(data) {
+		return nil, fmt.Errorf("%s CA file contains no certificates", purpose)
+	}
+	return roots, nil
 }
 
 // rotatingClientCertificate rereads a projected certificate on every
@@ -161,23 +170,15 @@ func routerTLSConfig(c Config) (*tls.Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(c.RouterCAFile)
+	roots, err := loadRoots(c.RouterCAFile, "native router")
 	if err != nil {
-		return nil, fmt.Errorf("cannot read native router CA file")
-	}
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(data) {
-		return nil, fmt.Errorf("native router CA file contains no certificates")
-	}
-	serverName := c.RouterServerName
-	if serverName == "" {
-		serverName = base.Hostname()
+		return nil, err
 	}
 	load := rotatingClientCertificate(c.RouterCertFile, c.RouterKeyFile, "native router client")
 	if _, err := load(nil); err != nil {
 		return nil, err
 	}
-	return &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots, ServerName: serverName, GetClientCertificate: load}, nil
+	return &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots, ServerName: cmp.Or(c.RouterServerName, base.Hostname()), GetClientCertificate: load}, nil
 }
 
 func rpcDeadline(ctx context.Context, method string, req, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {

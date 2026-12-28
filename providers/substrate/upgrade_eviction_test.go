@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"google.golang.org/protobuf/proto"
-	ctrl "sigs.k8s.io/controller-runtime"
 	"strings"
 	"testing"
+
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
+
+	"google.golang.org/protobuf/proto"
+	ctrl "sigs.k8s.io/controller-runtime"
 
 	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
 	pb "github.com/orka-agents/orka-workspace/providers/substrate/nativepb"
@@ -153,7 +156,7 @@ func TestDataOnlyResumeFollowsDigestPinnedOperatorWorkerImage(t *testing.T) {
 	c, native, request := fixture(t, true)
 	mutateSourcePool(t, c, setSourceWorkerImage(pinnedWorkerImageA))
 	next := suspendedSuccessor(t, c, native, request)
-	_, before, err := driver(c, native).read(t.Context(), request.Key)
+	_, before, err := driver(c, native).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +166,7 @@ func TestDataOnlyResumeFollowsDigestPinnedOperatorWorkerImage(t *testing.T) {
 	if image, _, _ := unstructured.NestedString(privatePoolSpec(t, c), "workerImage"); image != pinnedWorkerImageB {
 		t.Fatalf("resumed private worker image = %q, want the operator pool's current %q", image, pinnedWorkerImageB)
 	}
-	_, record, err := driver(c, native).read(t.Context(), request.Key)
+	_, record, err := driver(c, native).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +174,7 @@ func TestDataOnlyResumeFollowsDigestPinnedOperatorWorkerImage(t *testing.T) {
 		t.Fatalf("worker image provenance = %#v, want one transition", record.WorkerImageProvenance)
 	}
 	transition := record.WorkerImageProvenance[0]
-	if transition.From != pinnedWorkerImageA || transition.To != pinnedWorkerImageB || transition.PreviousRuntimePoolDigest != digest(previousSpec) || transition.ObservedAt.IsZero() {
+	if transition.From != pinnedWorkerImageA || transition.To != pinnedWorkerImageB || transition.PreviousRuntimePoolDigest != kit.Digest(previousSpec) || transition.ObservedAt.IsZero() {
 		t.Fatalf("worker image transition = %#v", transition)
 	}
 	if record.InheritedCheckpoint == nil || native.boots != 2 {
@@ -238,7 +241,7 @@ func TestDataCheckpointRecordsSandboxRuntime(t *testing.T) {
 	c, native, request := fixture(t, true)
 	first := ready(t, c, native, request)
 	retired(t, c, native, request, first.Identity, true)
-	_, record, err := driver(c, native).read(t.Context(), request.Key)
+	_, record, err := driver(c, native).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -298,8 +301,8 @@ func TestRestoreCrashOnARestartedWorkerIsNotClassifiedByItsNewRuntime(t *testing
 		}
 	}
 	provisioned := sdk.FindCondition(workspace.Status.Conditions, string(api.ConditionWorkspaceProvisioned))
-	if workspace.Status.State != api.ExecutionWorkspaceStateFailed || provisioned == nil || provisioned.Reason != instanceFailedReason {
-		t.Fatalf("restore crash on a restarted worker = %s %+v; want %s without runtime classification", workspace.Status.State, provisioned, instanceFailedReason)
+	if workspace.Status.State != api.ExecutionWorkspaceStateFailed || provisioned == nil || provisioned.Reason != kit.ReasonInstanceFailed {
+		t.Fatalf("restore crash on a restarted worker = %s %+v; want %s without runtime classification", workspace.Status.State, provisioned, kit.ReasonInstanceFailed)
 	}
 }
 
@@ -310,8 +313,8 @@ func restoreCrashCondition(t *testing.T, c client.Client, native *nativeFixture,
 	r := &ExecutionWorkspaceReconciler{Client: c, Control: native, Config: Config{RouterEndpoint: fixtureRouter}}
 	workspace := &api.ExecutionWorkspace{}
 	for range 12 {
-		_, _ = r.Reconcile(t.Context(), ctrl.Request{NamespacedName: clientKey(next.Key)})
-		if err := c.Get(t.Context(), clientKey(next.Key), workspace); err != nil {
+		_, _ = r.Reconcile(t.Context(), ctrl.Request{NamespacedName: kit.WorkspaceKey(next.Key)})
+		if err := c.Get(t.Context(), kit.WorkspaceKey(next.Key), workspace); err != nil {
 			t.Fatal(err)
 		}
 		if workspace.Status.State == api.ExecutionWorkspaceStateFailed {
@@ -335,8 +338,8 @@ func TestRestoreCrashIgnoresASameEpochDefaultRuntimeChange(t *testing.T) {
 	native.afterCrash = func(worker *pb.Worker) {
 		worker.Status.SandboxClasses[0].DefaultRuntime.Version = &pb.VersionedSandboxCompat{SchemaVersion: "v1", Attributes: []*pb.AttributeEntry{{Key: "sandbox_bundle_hash", Value: "runsc-release-2"}}}
 	}
-	if provisioned := restoreCrashCondition(t, c, native, next); provisioned.Reason != instanceFailedReason {
-		t.Fatalf("same-runtime restore crash after a same-epoch default change = %+v; want %s", provisioned, instanceFailedReason)
+	if provisioned := restoreCrashCondition(t, c, native, next); provisioned.Reason != kit.ReasonInstanceFailed {
+		t.Fatalf("same-runtime restore crash after a same-epoch default change = %+v; want %s", provisioned, kit.ReasonInstanceFailed)
 	}
 }
 
@@ -369,8 +372,8 @@ func TestSynchronousRestoreCrashAfterADefaultChangeIsNotClassified(t *testing.T)
 	native.afterCrash = func(worker *pb.Worker) {
 		worker.Status.SandboxClasses[0].DefaultRuntime.Version = proto.Clone(original).(*pb.VersionedSandboxCompat)
 	}
-	if provisioned := restoreCrashCondition(t, c, native, next); provisioned.Reason != instanceFailedReason {
-		t.Fatalf("restore crash after a default change = %+v; want %s", provisioned, instanceFailedReason)
+	if provisioned := restoreCrashCondition(t, c, native, next); provisioned.Reason != kit.ReasonInstanceFailed {
+		t.Fatalf("restore crash after a default change = %+v; want %s", provisioned, kit.ReasonInstanceFailed)
 	}
 }
 
@@ -388,8 +391,8 @@ func TestSynchronousRestoreCrashWithAReplacementWorkerIsNotClassified(t *testing
 		replacement.Metadata.Uid += "-replacement"
 		native.workers[replacement.Metadata.Name] = replacement
 	}
-	if provisioned := restoreCrashCondition(t, c, native, next); provisioned.Reason != instanceFailedReason {
-		t.Fatalf("restore crash with a replacement Worker in the pool = %+v; want %s", provisioned, instanceFailedReason)
+	if provisioned := restoreCrashCondition(t, c, native, next); provisioned.Reason != kit.ReasonInstanceFailed {
+		t.Fatalf("restore crash with a replacement Worker in the pool = %+v; want %s", provisioned, kit.ReasonInstanceFailed)
 	}
 }
 
@@ -424,7 +427,7 @@ func TestRestoreCrashUnderAnotherSandboxRuntimeIsClassified(t *testing.T) {
 				if provisioned.Reason != sandboxRuntimeRestoreFailedReason || !strings.Contains(provisioned.Message, "different sandbox runtime") || !strings.Contains(provisioned.Message, "never replayed") {
 					t.Fatalf("cross-runtime restore crash condition = %+v", provisioned)
 				}
-			} else if provisioned.Reason != instanceFailedReason {
+			} else if provisioned.Reason != kit.ReasonInstanceFailed {
 				t.Fatalf("same-runtime restore crash condition = %+v", provisioned)
 			}
 			if native.boots != 2 {
@@ -440,7 +443,7 @@ func TestRestoreCrashUnderAnotherSandboxRuntimeIsClassified(t *testing.T) {
 func TestTerminatingFencedWorkerRemainsObservableAndSuspendable(t *testing.T) {
 	c, native, request := fixture(t, true)
 	first := ready(t, c, native, request)
-	_, record, err := driver(c, native).read(t.Context(), request.Key)
+	_, record, err := driver(c, native).Read(t.Context(), request.Key)
 	if err != nil || record.Worker == nil {
 		t.Fatalf("ready instance has no worker fence: %v", err)
 	}
@@ -519,7 +522,7 @@ func TestCheckpointRestoreFollowsDigestPinnedOperatorWorkerImage(t *testing.T) {
 				return
 			}
 			ready(t, c, native, request)
-			_, record, err := driver(c, native).read(t.Context(), request.Key)
+			_, record, err := driver(c, native).Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -564,7 +567,7 @@ func TestCheckpointRestoreRejectsChangedOperatorPoolLabels(t *testing.T) {
 			c, native, source, _ := suspendedSource(t)
 			cp := exportReady(t, c, native, newCheckpoint(t, c, source, false))
 			request := restoreRequest(t, c, source, cp)
-			_, sourceRecord, err := driver(c, native).read(t.Context(), source.Key)
+			_, sourceRecord, err := driver(c, native).Read(t.Context(), source.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -602,7 +605,7 @@ func TestRegisterCheckpointRecoversUnstampedCatalog(t *testing.T) {
 	first := ready(t, c, native, request)
 	retired(t, c, native, request, first.Identity, true)
 	d := driver(c, native)
-	_, record, err := d.read(t.Context(), request.Key)
+	_, record, err := d.Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -662,7 +665,7 @@ func TestCheckpointRestoreOfCatalogWithoutRecordedLabels(t *testing.T) {
 			cp := exportReady(t, c, native, newCheckpoint(t, c, source, false))
 			request := restoreRequest(t, c, source, cp)
 			d := driver(c, native)
-			_, sourceRecord, err := d.read(t.Context(), source.Key)
+			_, sourceRecord, err := d.Read(t.Context(), source.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
