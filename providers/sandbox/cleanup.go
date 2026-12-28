@@ -27,6 +27,9 @@ func (d *Lifecycle) StopInstance(ctx context.Context, key sdk.AllocationKey, ide
 		case sdk.AllocationStopped:
 			return nil
 		case sdk.AllocationPending, sdk.AllocationReady:
+			if record.Operation == kit.OperationDelete {
+				return sdk.ErrRequestConflict
+			}
 		}
 		if err := d.recoverIssued(ctx, cm, record); err != nil {
 			return err
@@ -344,6 +347,9 @@ func (d *Lifecycle) DeleteAllocation(ctx context.Context, key sdk.AllocationKey,
 			return err
 		}
 		if record.Observation.State == sdk.AllocationDeleted {
+			if record.DeletionPolicy == nil {
+				return sdk.ErrRequestConflict
+			}
 			if err := validateRuntimeVolumes(record.Request.Runtime); err != nil {
 				return err
 			}

@@ -67,12 +67,19 @@ func (r *Record) Withdrawn() sdk.AllocationObservation {
 }
 
 // Live reports an instance that is still wanted and has not been lost.
-func (r *Record) Live() bool { return r.Operation == OperationEnsure && r.Failure == "" }
+func (r *Record) Live() bool {
+	return r.Operation == OperationEnsure && r.Failure == "" && !r.Settled()
+}
+
+// Settled reports an instance whose termination was proven.
+func (r *Record) Settled() bool {
+	return r.Observation.State == sdk.AllocationStopped || r.Observation.State == sdk.AllocationDeleted
+}
 
 // AcceptsPolicy reports whether a deletion may proceed under policy.
 func (r *Record) AcceptsPolicy(policy api.ExecutionWorkspaceDeletionPolicy) error {
 	switch {
-	case r.Observation.State != sdk.AllocationStopped && r.Observation.State != sdk.AllocationDeleted:
+	case !r.Settled():
 		return sdk.ErrInstanceRunning
 	case r.DeletionPolicy != nil && *r.DeletionPolicy != policy:
 		return sdk.ErrRequestConflict
@@ -262,7 +269,8 @@ func (j Journal[R, P]) resolve(ctx context.Context, request sdk.WorkloadRequest)
 	if err != nil || request.Sequence > record.Common().Request.Sequence {
 		return cm, record, nil, err
 	}
-	if request.Sequence < record.Common().Request.Sequence {
+	retired := request.Sequence < record.Common().Request.Sequence
+	if retired {
 		if _, record, err = j.ReadAt(ctx, request.Key, j.HistoryKey(request.Key, request.Sequence), nil); err != nil {
 			return nil, nil, nil, err
 		}
@@ -271,7 +279,7 @@ func (j Journal[R, P]) resolve(ctx context.Context, request sdk.WorkloadRequest)
 	if common.Request.Revision != request.Revision {
 		return nil, nil, nil, sdk.ErrRequestConflict
 	}
-	if common.Request.Sequence != request.Sequence || !common.Live() {
+	if retired || !common.Live() {
 		final = &common.Observation
 	}
 	return cm, record, final, nil
@@ -467,7 +475,18 @@ func (j Journal[R, P]) Archive(ctx context.Context, cm *corev1.ConfigMap, record
 
 // Update runs one operation on the exact instance identity and returns what
 // its journal then records. A pending step leaves the operation to a retry.
-func (j Journal[R, P]) Update(ctx context.Context, key sdk.AllocationKey, identity sdk.InstanceIdentity, operation func(*corev1.ConfigMap, P) error) (observed sdk.AllocationObservation, err error) {
+func (j Journal[R, P]) Update(ctx context.Context, key sdk.AllocationKey, identity sdk.InstanceIdentity, operation func(*corev1.ConfigMap, P) error) (sdk.AllocationObservation, error) {
+	return j.update(ctx, key, identity, j.Require, operation)
+}
+
+// Revisit is Update for an operation that may find its work already settled.
+// Settled evidence stays readable after the journal's protection was released,
+// so the operation itself calls Require before any effect.
+func (j Journal[R, P]) Revisit(ctx context.Context, key sdk.AllocationKey, identity sdk.InstanceIdentity, operation func(*corev1.ConfigMap, P) error) (sdk.AllocationObservation, error) {
+	return j.update(ctx, key, identity, func(context.Context, *corev1.ConfigMap, P) error { return nil }, operation)
+}
+
+func (j Journal[R, P]) update(ctx context.Context, key sdk.AllocationKey, identity sdk.InstanceIdentity, require func(context.Context, *corev1.ConfigMap, P) error, operation func(*corev1.ConfigMap, P) error) (observed sdk.AllocationObservation, err error) {
 	err = Retry(func() error {
 		cm, record, err := j.Read(ctx, key)
 		if err != nil {
@@ -476,7 +495,7 @@ func (j Journal[R, P]) Update(ctx context.Context, key sdk.AllocationKey, identi
 		if record.Common().Observation.Identity != identity {
 			return sdk.ErrStaleIdentity
 		}
-		if err := j.Require(ctx, cm, record); err != nil {
+		if err := require(ctx, cm, record); err != nil {
 			return err
 		}
 		err = Settled(operation(cm, record))

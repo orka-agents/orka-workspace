@@ -101,6 +101,11 @@ func TestRuntimeRequestRejectsPreBootstrapCredentialAccess(t *testing.T) {
 			p.Volumes = []corev1.Volume{{VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{}}}}}}}
 		},
 		"different image": func(p *corev1.PodSpec) { p.Containers[0].Image = "different" },
+		"second supervisor": func(p *corev1.PodSpec) {
+			second := *p.Containers[0].DeepCopy()
+			second.Command = []string{"/other"}
+			p.Containers = append(p.Containers, second)
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			changed := request

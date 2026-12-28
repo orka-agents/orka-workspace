@@ -5,6 +5,7 @@ package kittest
 import (
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
@@ -188,5 +189,28 @@ func reconcileDoesNotAcknowledgeMismatchedAttachmentEpoch[R any, P kit.RecordPoi
 	current = Workspace(t, c, request.Key)
 	if current.Status.State != api.ExecutionWorkspaceStateDeleted || current.Status.AttachedEpoch != 0 {
 		t.Fatal("mismatched attachment prevented no-allocation deletion")
+	}
+}
+
+// Revoking an attachment is maintenance for the whole pass, so an invalid
+// launch intent falls back to the journal even after this pass acknowledged
+// the revocation.
+func reconcileAttachmentRevocationSurvivesInvalidWorkload[R any, P kit.RecordPointer[R]](t *testing.T, newFixture New[R, P]) {
+	f := newFixture(t)
+	f.WaitReady(t)
+	workspace := f.Workspace(t)
+	workspace.Spec.Attachment = nil
+	workspace.Spec.Workload.Revision = "sha256:" + strings.Repeat("0", 64)
+	if err := f.Client.Update(t.Context(), workspace); err != nil {
+		t.Fatal(err)
+	}
+	workspace.Status.AttachedEpoch = 7
+	if err := f.Client.Status().Update(t.Context(), workspace); err != nil {
+		t.Fatal(err)
+	}
+	f.Reconcile(t)
+	workspace = f.Workspace(t)
+	if workspace.Status.AttachedEpoch != 0 || !sdk.ConditionIsTrue(workspace.Status.Conditions, string(api.ConditionWorkspaceProvisioned)) {
+		t.Fatalf("revocation lost the journaled instance: %#v", workspace.Status)
 	}
 }

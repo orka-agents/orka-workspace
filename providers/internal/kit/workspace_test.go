@@ -43,3 +43,16 @@ func TestFailureLookupRejectsAnotherInstanceJournal(t *testing.T) {
 		t.Fatalf("another instance's journal was trusted: %q, %v", p.failure, p.err)
 	}
 }
+
+func TestSettledRecordIsNeverLive(t *testing.T) {
+	record := NewRecord("v1", sdk.WorkloadRequest{}, "allocation", "instance")
+	if !record.Live() {
+		t.Fatal("a new record is not live")
+	}
+	for _, state := range []sdk.AllocationState{sdk.AllocationStopped, sdk.AllocationDeleted} {
+		record.Observation.State = state
+		if record.Live() {
+			t.Fatalf("a %s record would be started again", state)
+		}
+	}
+}

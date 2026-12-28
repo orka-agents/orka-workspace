@@ -328,3 +328,40 @@ func TestLostCreatedResourceRetirementFailsClosed(t *testing.T) {
 		}
 	}
 }
+
+// Core may finalize a workspace that another controller still holds. Its
+// journal is released by then, and rechecks must keep reading the tombstone.
+func TestSettledEvidenceOutlivesJournalProtection(t *testing.T) {
+	c, native, request := fixture(t, false)
+	first := ready(t, c, native, request)
+	retired(t, c, native, request, first.Identity, false)
+	policy := api.ExecutionWorkspaceDeletionPolicy{ProviderResources: api.WorkspaceDeletionActionDelete, PersistentVolumes: api.WorkspaceDeletionActionDelete, Checkpoints: api.WorkspaceDeletionActionDelete}
+	remove := func() (sdk.AllocationObservation, error) {
+		return driver(c, native).DeleteAllocation(t.Context(), request.Key, first.Identity, policy)
+	}
+	out, err := remove()
+	for range 12 {
+		if err != nil || out.State == sdk.AllocationDeleted {
+			break
+		}
+		out, err = remove()
+	}
+	if err != nil || out.State != sdk.AllocationDeleted {
+		t.Fatalf("never deleted: %q, %v", out.State, err)
+	}
+	cm := &corev1.ConfigMap{}
+	if err := c.Get(t.Context(), driver(c, native).Key(request.Key), cm); err != nil {
+		t.Fatal(err)
+	}
+	cm.Finalizers = nil
+	metav1.SetMetaDataAnnotation(&cm.ObjectMeta, ControllerName+"/journal-released", "proof")
+	if err := c.Update(t.Context(), cm); err != nil {
+		t.Fatal(err)
+	}
+	if out, err = driver(c, native).StopInstance(t.Context(), request.Key, first.Identity); err != nil || out.State != sdk.AllocationDeleted || out.Disposition == nil {
+		t.Fatalf("Stop lost the tombstone: %#v, %v", out, err)
+	}
+	if out, err = remove(); err != nil || out.State != sdk.AllocationDeleted || out.Disposition == nil {
+		t.Fatalf("Delete lost the tombstone: %#v, %v", out, err)
+	}
+}

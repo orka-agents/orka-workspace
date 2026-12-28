@@ -185,14 +185,16 @@ func owned(actual, desired client.Object, ref objectReference) bool {
 }
 
 func (d *Lifecycle) ensureNative(ctx context.Context, cm *corev1.ConfigMap, record *journalRecord) error {
-	if record.Volume != nil && record.Storage == nil {
-		if err := d.verifyStorageClass(ctx, record); err != nil {
-			return err
-		}
-	}
 	for i := range natives(cm, record) {
 		// The anchor's UID, recorded first, becomes every later object's owner.
-		if err := d.ensureObject(ctx, cm, record, natives(cm, record)[i]); err != nil {
+		object := natives(cm, record)[i]
+		if object.ref == &record.Claim && record.Volume != nil && record.Storage == nil {
+			// Creating the claim provisions its volume from this exact class.
+			if err := d.verifyStorageClass(ctx, record); err != nil {
+				return err
+			}
+		}
+		if err := d.ensureObject(ctx, cm, record, object); err != nil {
 			return err
 		}
 	}

@@ -156,13 +156,18 @@ func anchorOwner(record *journalRecord) metav1.OwnerReference {
 	return metav1.OwnerReference{APIVersion: "v1", Kind: "ConfigMap", Name: record.Anchor.Name, UID: types.UID(record.Anchor.UID)}
 }
 
-// anchor reads the record's exact anchor, nil when it is absent.
+// anchor reads the record's exact anchor, nil when it is absent. A recorded
+// UID already proves its lifetime; an unrecorded one is admitted only when
+// everything about it is what this provider wrote.
 func (d *Lifecycle) anchor(ctx context.Context, cm *corev1.ConfigMap, record *journalRecord) (*corev1.ConfigMap, error) {
 	anchor, expected := &corev1.ConfigMap{}, anchorObject(cm, record)
 	if found, err := kit.Find(ctx, d.Client, client.ObjectKeyFromObject(expected), anchor); !found {
 		return nil, err
 	}
-	if !record.Anchor.admits(string(anchor.UID)) || !maps.Equal(anchor.Labels, expected.Labels) || !maps.Equal(anchor.Data, expected.Data) || len(anchor.BinaryData) != 0 || len(anchor.OwnerReferences) != 0 {
+	if !record.Anchor.admits(string(anchor.UID)) || !maps.Equal(anchor.Labels, expected.Labels) || anchor.Data["journalUID"] != expected.Data["journalUID"] {
+		return nil, sdk.ErrStaleIdentity
+	}
+	if record.Anchor.UID == "" && (!maps.Equal(anchor.Data, expected.Data) || len(anchor.BinaryData) != 0 || len(anchor.OwnerReferences) != 0) {
 		return nil, sdk.ErrStaleIdentity
 	}
 	return anchor, nil
@@ -267,11 +272,12 @@ func vacant(worker *pb.Worker) bool {
 }
 
 func (d *Lifecycle) assignments(ctx context.Context, worker string) (out []*pb.ActorAssignment, err error) {
-	return out, pages(func(options *pb.ListOptions) (string, error) {
+	err = pages(func(options *pb.ListOptions) (string, error) {
 		page, err := d.control.ListWorkerActorAssignments(ctx, &pb.ListWorkerActorAssignmentsRequest{Worker: &pb.ObjectRef{Name: worker}, Options: options})
 		out = append(out, page.GetActorAssignments()...)
 		return page.GetNextPageToken(), err
 	})
+	return out, err
 }
 
 // verifyWorkerExclusive fails closed when any Actor other than this record's

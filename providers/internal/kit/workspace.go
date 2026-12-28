@@ -106,7 +106,10 @@ type pass struct {
 	intent    intent
 	disabled  bool
 	admitted  bool
-	invalid   error // why spec.workload cannot be launched
+	// maintenance work proceeds without current admission. It is what core
+	// asked before this pass acknowledged anything.
+	maintenance bool
+	invalid     error // why spec.workload cannot be launched
 
 	workload *sdk.WorkloadRequest
 	observed sdk.AllocationObservation
@@ -165,6 +168,7 @@ func (r *Workspaces) begin(workspace *api.ExecutionWorkspace, provider *api.Exec
 	default:
 		p.intent = hold
 	}
+	p.maintenance = p.intent > serve || p.disabled || needsRevocation(workspace)
 	return p
 }
 
@@ -172,14 +176,9 @@ func (p *pass) suspended() bool {
 	return p.workspace.Spec.DesiredState == api.ExecutionWorkspaceDesiredSuspended
 }
 
-// maintenance work proceeds without current admission.
-func (p *pass) maintenance() bool {
-	return p.intent > serve || p.disabled || needsRevocation(p.workspace)
-}
-
 func (p *pass) run(ctx context.Context) (Progress, error) {
 	p.driver = p.Driver(p.workspace)
-	if !p.maintenance() {
+	if !p.maintenance {
 		if !p.admitted {
 			p.err = p.driver.RevokeWithdrawn(ctx, p.key)
 			return Waiting, nil
@@ -237,7 +236,7 @@ func (p *pass) observe(ctx context.Context) {
 		// The pass will not reach EnsureAllocation's own revocation.
 		p.err = errors.Join(p.err, p.driver.RevokeWithdrawn(ctx, p.key))
 	}
-	if p.workspace.Spec.Retirement != nil || p.intent >= quarantine || p.invalid != nil && p.maintenance() {
+	if p.workspace.Spec.Retirement != nil || p.intent >= quarantine || p.invalid != nil && p.maintenance {
 		// Cleanup uses only this workspace's durable instance fence. A
 		// malformed launch intent cannot authorize a different workspace.
 		p.observed, p.err = p.recorded(ctx)

@@ -310,19 +310,23 @@ func (r WorkloadRequest) validateRuntime() error {
 
 // validateSupervisor matches the runtime container to the frozen request.
 func (r WorkloadRequest) validateSupervisor() error {
-	containers := r.Runtime.Template.Spec.Containers
-	at := slices.IndexFunc(containers, func(container corev1.Container) bool { return container.Name == r.Runtime.ContainerName })
-	if at < 0 {
-		return fmt.Errorf("runtime container is missing from the template")
-	}
 	type definition struct {
 		Image         string
 		Command, Args []string
 		Resources     corev1.ResourceRequirements
 	}
-	container := containers[at]
-	if !apiequality.Semantic.DeepEqual(definition{container.Image, container.Command, container.Args, container.Resources}, definition{r.Image, r.Command, r.Args, r.Resources}) {
-		return fmt.Errorf("runtime container must match the frozen image, command, arguments and resources")
+	found, want := false, definition{r.Image, r.Command, r.Args, r.Resources}
+	for _, container := range r.Runtime.Template.Spec.Containers {
+		if container.Name != r.Runtime.ContainerName {
+			continue
+		}
+		found = true
+		if !apiequality.Semantic.DeepEqual(definition{container.Image, container.Command, container.Args, container.Resources}, want) {
+			return fmt.Errorf("runtime container must match the frozen image, command, arguments and resources")
+		}
+	}
+	if !found {
+		return fmt.Errorf("runtime container is missing from the template")
 	}
 	return nil
 }

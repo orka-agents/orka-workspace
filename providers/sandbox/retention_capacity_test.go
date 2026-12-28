@@ -500,3 +500,20 @@ func TestSandboxCleanupReleasesReservationWhoseIntentResponseWasLost(t *testing.
 		t.Fatalf("completed deletion leaked an uncertain reservation: %v", err)
 	}
 }
+
+func TestSuspensionIgnoresAnotherClassesUnreadableJournal(t *testing.T) {
+	c, request := fixture(t, true)
+	request = cappedSandboxRequest(t, c, request, 1)
+	first := ready(t, c, request)
+	other := anotherSandboxRequest(t, c, request, "other", "another-class")
+	ready(t, c, other)
+	cm := &corev1.ConfigMap{}
+	if err := c.Get(t.Context(), New(c).Key(other.Key), cm); err != nil {
+		t.Fatal(err)
+	}
+	cm.Labels["example.com/added-by-policy"] = "true"
+	if err := c.Update(t.Context(), cm); err != nil {
+		t.Fatal(err)
+	}
+	suspended(t, c, request, first)
+}

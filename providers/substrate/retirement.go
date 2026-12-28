@@ -323,7 +323,7 @@ func (d *Lifecycle) verifyCheckpoint(ctx context.Context, checkpoint *checkpoint
 // journal write makes the deadline check and the record that it started one
 // atomic update.
 func (d *Lifecycle) SuspendInstance(ctx context.Context, key sdk.AllocationKey, identity sdk.InstanceIdentity, notAfter *metav1.Time) (sdk.AllocationObservation, error) {
-	return d.Update(ctx, key, identity, func(cm *corev1.ConfigMap, record *journalRecord) error {
+	return d.Revisit(ctx, key, identity, func(cm *corev1.ConfigMap, record *journalRecord) error {
 		if record.Failure != "" {
 			return fmt.Errorf("a failed native instance has no data to suspend; Stop retires it")
 		}
@@ -347,7 +347,11 @@ func (d *Lifecycle) SuspendInstance(ctx context.Context, key sdk.AllocationKey, 
 			}
 		case !record.SuspendEnabled || record.Operation != kit.OperationEnsure:
 			return fmt.Errorf("native suspension is unsupported or already retired")
-		default:
+		}
+		if err := d.Require(ctx, cm, record); err != nil {
+			return err
+		}
+		if record.Operation != kit.OperationSuspend {
 			if err := d.beginSuspension(ctx, cm, record); err != nil {
 				return err
 			}
@@ -577,12 +581,15 @@ func deletedDisposition(data bool) *api.ExecutionWorkspaceDisposition {
 
 // DeleteAllocation implements sdk.Lifecycle.
 func (d *Lifecycle) DeleteAllocation(ctx context.Context, key sdk.AllocationKey, identity sdk.InstanceIdentity, policy api.ExecutionWorkspaceDeletionPolicy) (sdk.AllocationObservation, error) {
-	return d.Update(ctx, key, identity, func(cm *corev1.ConfigMap, record *journalRecord) error {
+	return d.Revisit(ctx, key, identity, func(cm *corev1.ConfigMap, record *journalRecord) error {
 		if err := record.AcceptsPolicy(policy); err != nil || record.Observation.State == sdk.AllocationDeleted {
 			return err
 		}
 		if !kit.AllDelete(policy) {
 			return fmt.Errorf("native runtime currently requires delete policy")
+		}
+		if err := d.Require(ctx, cm, record); err != nil {
+			return err
 		}
 		if record.Operation != kit.OperationDelete {
 			record.Operation, record.DeletionPolicy = kit.OperationDelete, &policy

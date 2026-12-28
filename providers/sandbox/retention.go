@@ -131,12 +131,22 @@ func (d *Lifecycle) verifyRetentionScope(ctx context.Context, record *journalRec
 		if !strings.HasPrefix(object.Name, "sandbox-workspace-") {
 			continue
 		}
+		// Another class's journal, whatever its condition, holds no slot here.
+		var scope struct {
+			Request sdk.WorkloadRequest `json:"request"`
+		}
+		if err := json.Unmarshal([]byte(object.Data[kit.JournalDataKey]), &scope); err != nil {
+			return fmt.Errorf("cannot account for Sandbox journal %s: %w", object.Name, err)
+		}
+		if scope.Request.Runtime == nil || scope.Request.Runtime.ClassBinding.UID != record.Request.Runtime.ClassBinding.UID {
+			continue
+		}
 		existing, _, err := d.Decode(object, nil)
 		if err != nil {
 			return fmt.Errorf("cannot account for Sandbox journal %s: %w", object.Name, err)
 		}
 		reservation, state := existing.RetentionReservation, existing.Observation.State
-		if existing.Request.Runtime == nil || existing.Request.Runtime.ClassBinding.UID != record.Request.Runtime.ClassBinding.UID || state == sdk.AllocationDeleted || state == sdk.AllocationReady ||
+		if state == sdk.AllocationDeleted || state == sdk.AllocationReady ||
 			existing.Operation != kit.OperationSuspend && reservation == nil {
 			continue
 		}

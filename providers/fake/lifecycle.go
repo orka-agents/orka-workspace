@@ -58,6 +58,9 @@ func validateJournalRecord(record *journalRecord) error {
 		return fmt.Errorf("invalid fake journal request: %w", err)
 	}
 	if record.Observation.State != sdk.AllocationDeleted {
+		if record.Request.Runtime != nil && record.Pod == nil {
+			return fmt.Errorf("runtime journal has no Pod intent")
+		}
 		return nil
 	}
 	if record.DeletionPolicy == nil {
@@ -221,6 +224,9 @@ func (d *Lifecycle) SuspendInstance(ctx context.Context, key sdk.AllocationKey, 
 
 // retire journals the intent, then stops the exact Pod.
 func (d *Lifecycle) retire(ctx context.Context, cm *corev1.ConfigMap, record *journalRecord, operation kit.Operation) error {
+	if record.Operation == kit.OperationDelete {
+		return sdk.ErrRequestConflict
+	}
 	if record.Pod != nil && record.Pod.UID == "" && record.CreateIssued {
 		pod, err := d.pod(ctx, record)
 		if client.IgnoreNotFound(err) != nil {

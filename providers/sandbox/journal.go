@@ -93,6 +93,9 @@ func validateJournalRecord(record *journalRecord) error {
 	if err := record.Request.Validate(); err != nil {
 		return fmt.Errorf("invalid journal request: %w", err)
 	}
+	if record.Request.Runtime == nil {
+		return fmt.Errorf("journal request has no runtime")
+	}
 	if record.Volume != nil {
 		volume, err := (&profilev1alpha1.SandboxSuspendPolicy{Mode: profilev1alpha1.SandboxSuspendModeDataOnly, Volume: *record.Volume}).ResolveVolume()
 		if err != nil {

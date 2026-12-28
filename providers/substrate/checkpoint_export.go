@@ -158,7 +158,9 @@ func (d *Lifecycle) freezeExportTransfers(ctx context.Context, cm *corev1.Config
 			continue
 		}
 		request := workspace.Spec.Workload
-		if !index.imports(workspace, artifact) || request.Key != kit.KeyOf(workspace) || request.Sequence != 1 || request.Validate() != nil {
+		// awaitTransfers compares the full provider binding: refusing it here
+		// would keep every other import out of the fence.
+		if request.Runtime == nil || request.Runtime.ClassBinding != artifact.ClassBinding || request.Key.WorkspaceUID != workspace.UID || request.Key.ProviderUID != artifact.ProviderBinding.UID || request.Sequence != 1 || request.Validate() != nil {
 			return sdk.ErrStaleIdentity
 		}
 		index.Transfers = append(index.Transfers, transferOf(*request))
@@ -199,6 +201,9 @@ func importing(workspace *api.ExecutionWorkspace) bool {
 func (d *Lifecycle) awaitTransfers(ctx context.Context, namespace string, index *checkpointExport) error {
 	_, artifact, err := d.readCatalogReference(ctx, namespace, &index.Artifact)
 	if err != nil {
+		return err
+	}
+	if err := validateExportArtifact(namespace, index, artifact); err != nil {
 		return err
 	}
 	for _, transfer := range index.Transfers {

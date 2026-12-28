@@ -546,3 +546,22 @@ func TestPodAdmissionInjectedImagePullSecretsAreRejected(t *testing.T) {
 		t.Fatalf("Pod create attempts = %d", c.creates)
 	}
 }
+
+func TestRuntimeJournalWithoutPodIntentFailsClosed(t *testing.T) {
+	c, request := runtimeFixture(t)
+	first, err := New(c).EnsureAllocation(t.Context(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm, record, err := New(c).Read(t.Context(), request.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record.Pod = nil
+	if err := New(c).Save(t.Context(), cm, record); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := New(c).StopInstance(t.Context(), request.Key, first.Identity); err == nil {
+		t.Fatalf("a Pod without recorded intent was reported %s", out.State)
+	}
+}

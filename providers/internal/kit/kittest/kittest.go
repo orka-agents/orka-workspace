@@ -80,6 +80,7 @@ func Contract[R any, P kit.RecordPointer[R]](t *testing.T, newFixture New[R, P])
 		"ProviderConditionMilestonesAcrossAllocationAndCleanup":               providerConditionMilestonesAcrossAllocationAndCleanup[R, P],
 		"ProviderConditionsForNeverAllocatedDeletion":                         providerConditionsForNeverAllocatedDeletion[R, P],
 		"QuarantineStopAuthorizationStopsExactInstance":                       quarantineStopAuthorizationStopsExactInstance[R, P],
+		"ReconcileAttachmentRevocationSurvivesInvalidWorkload":                reconcileAttachmentRevocationSurvivesInvalidWorkload[R, P],
 		"ReconcileDoesNotAcknowledgeMismatchedAttachmentEpoch":                reconcileDoesNotAcknowledgeMismatchedAttachmentEpoch[R, P],
 		"ReconcileInvalidWorkloadPreservesExactOwnedCleanup":                  reconcileInvalidWorkloadPreservesExactOwnedCleanup[R, P],
 		"ReconcileRejectsAnotherWorkspaceWorkload":                            reconcileRejectsAnotherWorkspaceWorkload[R, P],
