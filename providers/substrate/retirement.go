@@ -323,7 +323,7 @@ func (d *Lifecycle) verifyCheckpoint(ctx context.Context, checkpoint *checkpoint
 // journal write makes the deadline check and the record that it started one
 // atomic update.
 func (d *Lifecycle) SuspendInstance(ctx context.Context, key sdk.AllocationKey, identity sdk.InstanceIdentity, notAfter *metav1.Time) (sdk.AllocationObservation, error) {
-	return d.Revisit(ctx, key, identity, func(cm *corev1.ConfigMap, record *journalRecord) error {
+	return d.Update(ctx, key, identity, func(cm *corev1.ConfigMap, record *journalRecord) error {
 		if record.Failure != "" {
 			return fmt.Errorf("a failed native instance has no data to suspend; Stop retires it")
 		}
@@ -581,7 +581,7 @@ func deletedDisposition(data bool) *api.ExecutionWorkspaceDisposition {
 
 // DeleteAllocation implements sdk.Lifecycle.
 func (d *Lifecycle) DeleteAllocation(ctx context.Context, key sdk.AllocationKey, identity sdk.InstanceIdentity, policy api.ExecutionWorkspaceDeletionPolicy) (sdk.AllocationObservation, error) {
-	return d.Revisit(ctx, key, identity, func(cm *corev1.ConfigMap, record *journalRecord) error {
+	return d.Update(ctx, key, identity, func(cm *corev1.ConfigMap, record *journalRecord) error {
 		if err := record.AcceptsPolicy(policy); err != nil || record.Observation.State == sdk.AllocationDeleted {
 			return err
 		}

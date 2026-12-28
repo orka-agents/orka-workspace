@@ -227,6 +227,9 @@ func (d *Lifecycle) retire(ctx context.Context, cm *corev1.ConfigMap, record *jo
 	if record.Operation == kit.OperationDelete {
 		return sdk.ErrRequestConflict
 	}
+	if err := d.Require(ctx, cm, record); err != nil {
+		return err
+	}
 	if record.Pod != nil && record.Pod.UID == "" && record.CreateIssued {
 		pod, err := d.pod(ctx, record)
 		if client.IgnoreNotFound(err) != nil {
@@ -256,6 +259,9 @@ func (d *Lifecycle) DeleteAllocation(ctx context.Context, key sdk.AllocationKey,
 			return err
 		}
 		if err := record.AcceptsPolicy(policy); err != nil || record.Observation.State == sdk.AllocationDeleted {
+			return err
+		}
+		if err := d.Require(ctx, cm, record); err != nil {
 			return err
 		}
 		record.Operation, record.DeletionPolicy = kit.OperationDelete, &policy

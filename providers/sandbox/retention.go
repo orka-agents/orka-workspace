@@ -253,7 +253,7 @@ func (d *Lifecycle) releaseSuspended(ctx context.Context, cm *corev1.ConfigMap, 
 		delete(ledger.Reservations, owner)
 		return d.updateRetention(ctx, ledgerCM, ledger)
 	})
-	if err != nil {
+	if err != nil || record.RetentionReservation == nil {
 		return err
 	}
 	record.RetentionReservation = nil

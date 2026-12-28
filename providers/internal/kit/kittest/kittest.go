@@ -72,6 +72,7 @@ func Contract[R any, P kit.RecordPointer[R]](t *testing.T, newFixture New[R, P])
 		"DisabledProviderNeverAllocatesAndUsesHeartbeat":                      disabledProviderNeverAllocatesAndUsesHeartbeat[R, P],
 		"DisabledProviderWithdrawsSignalsWithoutProgressingAllocation":        disabledProviderWithdrawsSignalsWithoutProgressingAllocation[R, P],
 		"JournalProtectionKeepsRecoveryFenceThroughCoreFinalization":          journalProtectionKeepsRecoveryFenceThroughCoreFinalization[R, P],
+		"JournalReleaseKeepsTombstoneWhileWorkspaceIsRetained":                journalReleaseKeepsTombstoneWhileWorkspaceIsRetained[R, P],
 		"JournalProtectionLegacyObserveIsReadOnlyBeforeBackfill":              journalProtectionLegacyObserveIsReadOnlyBeforeBackfill[R, P],
 		"JournalProtectionOrdersHistoricalReleaseAndRetainsIncompleteOrphans": journalProtectionOrdersHistoricalReleaseAndRetainsIncompleteOrphans[R, P],
 		"JournalProtectionRetainsCorruptTerminalRecoveryRecord":               journalProtectionRetainsCorruptTerminalRecoveryRecord[R, P],

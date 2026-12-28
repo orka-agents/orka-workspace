@@ -21,15 +21,17 @@ import (
 // StopInstance implements sdk.Lifecycle.
 func (d *Lifecycle) StopInstance(ctx context.Context, key sdk.AllocationKey, identity sdk.InstanceIdentity) (sdk.AllocationObservation, error) {
 	return d.Update(ctx, key, identity, func(cm *corev1.ConfigMap, record *journalRecord) error {
-		switch record.Observation.State {
-		case sdk.AllocationDeleted:
+		if record.Observation.State == sdk.AllocationDeleted {
 			return validateRuntimeVolumes(record.Request.Runtime)
-		case sdk.AllocationStopped:
+		}
+		if err := d.Require(ctx, cm, record); err != nil {
+			return err
+		}
+		if record.Observation.State == sdk.AllocationStopped {
 			return nil
-		case sdk.AllocationPending, sdk.AllocationReady:
-			if record.Operation == kit.OperationDelete {
-				return sdk.ErrRequestConflict
-			}
+		}
+		if record.Operation == kit.OperationDelete {
+			return sdk.ErrRequestConflict
 		}
 		if err := d.recoverIssued(ctx, cm, record); err != nil {
 			return err
@@ -66,6 +68,9 @@ func (d *Lifecycle) SuspendInstance(ctx context.Context, key sdk.AllocationKey, 
 	return d.Update(ctx, key, identity, func(cm *corev1.ConfigMap, record *journalRecord) error {
 		if record.Observation.State == sdk.AllocationDeleted {
 			return validateRuntimeVolumes(record.Request.Runtime)
+		}
+		if err := d.Require(ctx, cm, record); err != nil {
+			return err
 		}
 		if err := d.verifySuspension(ctx, cm, record, notAfter); err != nil || record.Observation.State == sdk.AllocationStopped {
 			return err
@@ -353,7 +358,16 @@ func (d *Lifecycle) DeleteAllocation(ctx context.Context, key sdk.AllocationKey,
 			if err := validateRuntimeVolumes(record.Request.Runtime); err != nil {
 				return err
 			}
+			if record.RetentionReservation != nil {
+				// Releasing it also writes this journal.
+				if err := d.Require(ctx, cm, record); err != nil {
+					return err
+				}
+			}
 			return d.releaseSuspended(ctx, cm, record)
+		}
+		if err := d.Require(ctx, cm, record); err != nil {
+			return err
 		}
 		if err := d.verifyCleanupDescendants(ctx, cm, record); err != nil {
 			return err

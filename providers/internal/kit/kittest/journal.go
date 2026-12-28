@@ -343,3 +343,47 @@ func journalProtectionRetainsCorruptTerminalRecoveryRecord[R any, P kit.RecordPo
 		t.Fatal("GC release discarded a terminal record that public lifecycle recovery rejects")
 	}
 }
+
+// Another controller's finalizer can hold a workspace after core finished with
+// it. Its journal is released by then; rechecks must keep its Deleted status.
+func journalReleaseKeepsTombstoneWhileWorkspaceIsRetained[R any, P kit.RecordPointer[R]](t *testing.T, newFixture New[R, P]) {
+	f := newFixture(t)
+	f.Reconcile(t)
+	workspace := f.Workspace(t)
+	workspace.Spec.DesiredState = api.ExecutionWorkspaceDesiredDeleted
+	workspace.Spec.Retirement = &api.WorkloadRetirement{Sequence: f.Request.Sequence, Identity: workspace.Status.Allocation.Identity, Action: api.WorkloadRetirementDelete}
+	workspace.Finalizers = append(workspace.Finalizers, "other.example/retain")
+	if err := f.Client.Update(t.Context(), workspace); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Client.Delete(t.Context(), workspace); err != nil {
+		t.Fatal(err)
+	}
+	for range 25 {
+		f.Reconcile(t)
+		if sdk.ConditionIsTrue(f.Workspace(t).Status.Conditions, string(api.ConditionWorkspaceFinalized)) {
+			break
+		}
+	}
+	workspace = f.Workspace(t)
+	if workspace.Status.State != api.ExecutionWorkspaceStateDeleted || workspace.Status.Disposition == nil {
+		t.Fatalf("workspace was not deleted: %#v", workspace.Status)
+	}
+	want := workspace.Status.Disposition.DeepCopy()
+	workspace.Finalizers = []string{"other.example/retain"}
+	if err := f.Client.Update(t.Context(), workspace); err != nil {
+		t.Fatal(err)
+	}
+	name := f.Journals(f.Client).Key(f.Request.Key)
+	if _, err := f.protect(t, name); err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(f.Journal(t, name).Finalizers, f.Journals(f.Client).Finalizer()) {
+		t.Fatal("finalized journal was not released")
+	}
+	f.Reconcile(t)
+	workspace = f.Workspace(t)
+	if workspace.Status.State != api.ExecutionWorkspaceStateDeleted || !reflect.DeepEqual(workspace.Status.Disposition, want) {
+		t.Fatalf("released journal withdrew deletion evidence: %#v", workspace.Status)
+	}
+}

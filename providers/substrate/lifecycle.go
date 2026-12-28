@@ -449,7 +449,7 @@ func (d *Lifecycle) observe(ctx context.Context, workspace *api.ExecutionWorkspa
 
 // StopInstance implements sdk.Lifecycle.
 func (d *Lifecycle) StopInstance(ctx context.Context, key sdk.AllocationKey, identity sdk.InstanceIdentity) (sdk.AllocationObservation, error) {
-	return d.Revisit(ctx, key, identity, func(cm *corev1.ConfigMap, record *journalRecord) error {
+	return d.Update(ctx, key, identity, func(cm *corev1.ConfigMap, record *journalRecord) error {
 		if record.Settled() {
 			return nil
 		}

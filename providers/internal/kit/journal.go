@@ -475,18 +475,9 @@ func (j Journal[R, P]) Archive(ctx context.Context, cm *corev1.ConfigMap, record
 
 // Update runs one operation on the exact instance identity and returns what
 // its journal then records. A pending step leaves the operation to a retry.
-func (j Journal[R, P]) Update(ctx context.Context, key sdk.AllocationKey, identity sdk.InstanceIdentity, operation func(*corev1.ConfigMap, P) error) (sdk.AllocationObservation, error) {
-	return j.update(ctx, key, identity, j.Require, operation)
-}
-
-// Revisit is Update for an operation that may find its work already settled.
-// Settled evidence stays readable after the journal's protection was released,
-// so the operation itself calls Require before any effect.
-func (j Journal[R, P]) Revisit(ctx context.Context, key sdk.AllocationKey, identity sdk.InstanceIdentity, operation func(*corev1.ConfigMap, P) error) (sdk.AllocationObservation, error) {
-	return j.update(ctx, key, identity, func(context.Context, *corev1.ConfigMap, P) error { return nil }, operation)
-}
-
-func (j Journal[R, P]) update(ctx context.Context, key sdk.AllocationKey, identity sdk.InstanceIdentity, require func(context.Context, *corev1.ConfigMap, P) error, operation func(*corev1.ConfigMap, P) error) (observed sdk.AllocationObservation, err error) {
+// The operation calls Require before its first effect; settled evidence stays
+// readable without it, even after the journal's protection was released.
+func (j Journal[R, P]) Update(ctx context.Context, key sdk.AllocationKey, identity sdk.InstanceIdentity, operation func(*corev1.ConfigMap, P) error) (observed sdk.AllocationObservation, err error) {
 	err = Retry(func() error {
 		cm, record, err := j.Read(ctx, key)
 		if err != nil {
@@ -494,9 +485,6 @@ func (j Journal[R, P]) update(ctx context.Context, key sdk.AllocationKey, identi
 		}
 		if record.Common().Observation.Identity != identity {
 			return sdk.ErrStaleIdentity
-		}
-		if err := require(ctx, cm, record); err != nil {
-			return err
 		}
 		err = Settled(operation(cm, record))
 		if observed = record.Common().Observation; err != nil {
@@ -534,6 +522,9 @@ func (j Journal[R, P]) RecordFailure(ctx context.Context, key sdk.AllocationKey,
 	return j.Update(ctx, key, lost.Identity, func(cm *corev1.ConfigMap, record P) error {
 		if record.Common().Operation != OperationEnsure {
 			return lost
+		}
+		if err := j.Require(ctx, cm, record); err != nil {
+			return err
 		}
 		return j.Fail(ctx, cm, record, lost.Reason)
 	})
