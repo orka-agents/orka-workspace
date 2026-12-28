@@ -305,7 +305,10 @@ func (p *pass) act(ctx context.Context) {
 		if mayStop {
 			p.observed, p.err = p.driver.StopInstance(ctx, p.key, p.observed.Identity)
 		}
-		if want == remove && p.err == nil && p.observed.State == sdk.AllocationStopped && p.authorized(api.WorkloadRetirementDelete) {
+		// A tombstone can precede the last bookkeeping of its deletion, so a
+		// Deleted instance is deleted again until that succeeds too.
+		settled := p.observed.State == sdk.AllocationStopped || p.observed.State == sdk.AllocationDeleted
+		if want == remove && p.err == nil && settled && p.authorized(api.WorkloadRetirementDelete) {
 			p.observed, p.err = p.driver.DeleteAllocation(ctx, p.key, p.observed.Identity, p.workspace.Spec.Lifecycle.DeletionPolicy)
 		}
 	case suspend:

@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -516,4 +517,65 @@ func TestSuspensionIgnoresAnotherClassesUnreadableJournal(t *testing.T) {
 		t.Fatal(err)
 	}
 	suspended(t, c, request, first)
+}
+
+type failingLedgerClient struct {
+	client.Client
+	failures int
+}
+
+func (c *failingLedgerClient) Update(ctx context.Context, object client.Object, options ...client.UpdateOption) error {
+	if c.failures > 0 && strings.HasPrefix(object.GetName(), "sandbox-retention-") {
+		c.failures--
+		return errors.New("ledger write failed")
+	}
+	return c.Client.Update(ctx, object, options...)
+}
+
+// The tombstone is saved before the class slot is released. A pass that fails
+// between them must be finished by a later one, or the slot leaks for good.
+func TestDeletionRetriesSlotReleaseAfterTombstone(t *testing.T) {
+	c, request := fixture(t, true)
+	request = cappedSandboxRequest(t, c, request, 1)
+	stopped := suspended(t, c, request, ready(t, c, request))
+	workspace := &workspacev1alpha1.ExecutionWorkspace{}
+	name := types.NamespacedName{Namespace: request.Key.Namespace, Name: request.Key.Name}
+	if err := c.Get(t.Context(), name, workspace); err != nil {
+		t.Fatal(err)
+	}
+	workspace.Spec.DesiredState = workspacev1alpha1.ExecutionWorkspaceDesiredDeleted
+	workspace.Spec.Retirement = &workspacev1alpha1.WorkloadRetirement{Sequence: request.Sequence, Identity: stopped.Identity, Action: workspacev1alpha1.WorkloadRetirementDelete}
+	if err := c.Update(t.Context(), workspace); err != nil {
+		t.Fatal(err)
+	}
+	failing := &failingLedgerClient{Client: c, failures: 1}
+	failed := false
+	for range 25 {
+		_, err := (&ExecutionWorkspaceReconciler{Client: failing}).Reconcile(t.Context(), ctrl.Request{NamespacedName: name})
+		if _, err := (&simulatedLifecycle{New(c)}).tick(t.Context(), stopped, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Get(t.Context(), name, workspace); err != nil {
+			t.Fatal(err)
+		}
+		if err != nil {
+			failed = true
+			if workspaceprovider.ConditionIsTrue(workspace.Status.Conditions, string(workspacev1alpha1.ConditionWorkspaceFinalized)) {
+				t.Fatal("a failed slot release was published as finalized")
+			}
+		}
+		if workspaceprovider.ConditionIsTrue(workspace.Status.Conditions, string(workspacev1alpha1.ConditionWorkspaceFinalized)) {
+			break
+		}
+	}
+	if !failed || !workspaceprovider.ConditionIsTrue(workspace.Status.Conditions, string(workspacev1alpha1.ConditionWorkspaceFinalized)) {
+		t.Fatalf("deletion did not fail once and then finish: %#v", workspace.Status)
+	}
+	_, record, err := New(c).Read(t.Context(), request.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ledger, err := New(c).ledger(t.Context(), record); err != nil || len(ledger.Reservations) != 0 {
+		t.Fatalf("finalized workspace still holds a suspension slot: %#v, %v", ledger, err)
+	}
 }
