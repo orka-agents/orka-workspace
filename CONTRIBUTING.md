@@ -1,8 +1,10 @@
 # Contributing
 
 Use the Go version and toolchain pinned in `go.mod`. This repository has two
-modules. The root module contains shared APIs, the SDK, and conformance tests.
+main modules. The root module contains shared APIs, the SDK, and conformance tests.
 `providers/` contains provider implementations and their backend dependencies.
+The live Substrate proof in `hack/external-substrate-e2e` is a third, separate
+module that imports both; `make check` builds and tests it too.
 
 Run `make check` before sending a change. It builds and tests both modules,
 checks formatting, `go vet` and `golangci-lint`, checks dependency boundaries,

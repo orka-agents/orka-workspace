@@ -25,6 +25,7 @@ on:
       - "go.mod"
       - "go.sum"
       - "providers/substrate/**"
+      - "providers/internal/**"
       - "providers/go.mod"
       - "providers/go.sum"
       - "hack/external-substrate-e2e/**"

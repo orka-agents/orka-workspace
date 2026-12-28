@@ -7,7 +7,7 @@ import (
 	"time"
 
 	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
-	"github.com/orka-agents/orka-workspace/providers/internal/kit"
+	"github.com/orka-agents/orka-workspace/providers/internal/kit/binary"
 	provider "github.com/orka-agents/orka-workspace/providers/substrate"
 	profile "github.com/orka-agents/orka-workspace/providers/substrate/api/v1alpha1"
 	pb "github.com/orka-agents/orka-workspace/providers/substrate/nativepb"
@@ -35,13 +35,13 @@ func main() {
 		config.EgressCredentialNamespaces = append(config.EgressCredentialNamespaces, strings.TrimSpace(value))
 		return nil
 	})
-	leader := kit.ParseFlags()
-	kit.Exit(2, config.ValidateEgressCredentials())
-	kit.Exit(2, provider.ValidateMaxConcurrentReconciles(*concurrency))
-	kit.Exit(1, run(leader, config, *concurrency))
+	leader := binary.ParseFlags()
+	binary.Exit(2, config.ValidateEgressCredentials())
+	binary.Exit(2, provider.ValidateMaxConcurrentReconciles(*concurrency))
+	binary.Exit(1, run(leader, config, *concurrency))
 }
 
-func run(leader *kit.Leader, config provider.Config, concurrency int) error {
+func run(leader *binary.Leader, config provider.Config, concurrency int) error {
 	// Without acknowledged native control, run only the provider reconciler so
 	// it withdraws any stale advertisement instead of crash-looping.
 	var native pb.ControlClient
@@ -55,7 +55,7 @@ func run(leader *kit.Leader, config provider.Config, concurrency int) error {
 		defer func() { _ = conn.Close() }()
 		native = pb.NewControlClient(conn)
 	}
-	scheme, err := kit.NewScheme(corev1.AddToScheme, api.AddToScheme, profile.AddToScheme)
+	scheme, err := binary.NewScheme(corev1.AddToScheme, api.AddToScheme, profile.AddToScheme)
 	if err != nil {
 		return err
 	}
@@ -63,14 +63,14 @@ func run(leader *kit.Leader, config provider.Config, concurrency int) error {
 	if err != nil {
 		return err
 	}
-	return kit.Start("substrate", leader, scheme, cacheOptions, func(_ ctrl.Manager, c client.Client) ([]kit.Setup, error) {
+	return binary.Start("substrate", leader, scheme, cacheOptions, func(_ ctrl.Manager, c client.Client) ([]binary.Setup, error) {
 		return controllerSetups(c, config, native, concurrency), nil
 	})
 }
 
 // controllerSetups registers lifecycle controllers only with native control.
-func controllerSetups(c client.Client, config provider.Config, native pb.ControlClient, concurrency int) []kit.Setup {
-	setups := []kit.Setup{(&provider.ProviderReconciler{Client: c, Config: config}).SetupWithManager}
+func controllerSetups(c client.Client, config provider.Config, native pb.ControlClient, concurrency int) []binary.Setup {
+	setups := []binary.Setup{(&provider.ProviderReconciler{Client: c, Config: config}).SetupWithManager}
 	if native == nil {
 		return setups
 	}

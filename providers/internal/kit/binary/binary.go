@@ -1,6 +1,8 @@
 // Copyright (c) 2026. MIT License - see LICENSE file for details.
 
-package kit
+// Package binary starts a provider process. It is separate from kit so that
+// importing a provider as a library does not pull in its logger and flags.
+package binary
 
 import (
 	"flag"

@@ -2,7 +2,7 @@ package main
 
 import (
 	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
-	"github.com/orka-agents/orka-workspace/providers/internal/kit"
+	"github.com/orka-agents/orka-workspace/providers/internal/kit/binary"
 	provider "github.com/orka-agents/orka-workspace/providers/sandbox"
 	sandboxapi "github.com/orka-agents/orka-workspace/providers/sandbox/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
@@ -17,12 +17,12 @@ import (
 )
 
 func main() {
-	leader := kit.ParseFlags()
-	scheme, err := kit.NewScheme(corev1.AddToScheme, networkingv1.AddToScheme, storagev1.AddToScheme, api.AddToScheme, sandboxapi.AddToScheme, nativev1beta1.AddToScheme, extv1beta1.AddToScheme)
-	kit.Exit(1, err)
-	kit.Exit(1, kit.Start("sandbox", leader, scheme, cache.Options{}, func(mgr ctrl.Manager, c client.Client) ([]kit.Setup, error) {
+	leader := binary.ParseFlags()
+	scheme, err := binary.NewScheme(corev1.AddToScheme, networkingv1.AddToScheme, storagev1.AddToScheme, api.AddToScheme, sandboxapi.AddToScheme, nativev1beta1.AddToScheme, extv1beta1.AddToScheme)
+	binary.Exit(1, err)
+	binary.Exit(1, binary.Start("sandbox", leader, scheme, cache.Options{}, func(mgr ctrl.Manager, c client.Client) ([]binary.Setup, error) {
 		backend, err := discovery.NewDiscoveryClientForConfig(mgr.GetConfig())
-		return []kit.Setup{
+		return []binary.Setup{
 			(&provider.ProviderReconciler{Client: c, Discovery: backend}).SetupWithManager,
 			(&provider.ExecutionWorkspaceReconciler{Client: c}).SetupWithManager,
 		}, err
