@@ -60,8 +60,9 @@ type FakeExecutionWorkspacePoolReconciler struct {
 
 // Reconcile derives every published value from the object being patched, so a
 // conflict retry never stamps stale capacity with a newer generation.
-func (r *FakeExecutionWorkspacePoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, err error) {
-	return result, kit.Retry(func() error {
+func (r *FakeExecutionWorkspacePoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	owned := false
+	err := kit.Retry(func() error {
 		pool := &api.ExecutionWorkspacePool{}
 		if found, err := kit.Find(ctx, r, req.NamespacedName, pool); !found {
 			return err
@@ -70,7 +71,7 @@ func (r *FakeExecutionWorkspacePoolReconciler) Reconcile(ctx context.Context, re
 		if found, err := kit.Find(ctx, r, types.NamespacedName{Name: pool.Spec.ProviderRef.Name}, provider); !found || provider.Spec.ControllerName != FakeWorkspaceControllerName {
 			return err
 		}
-		result.RequeueAfter = kit.HeartbeatPeriod
+		owned = true
 		configured, err := r.poolParametersAvailable(ctx, pool)
 		if err != nil {
 			return err
@@ -83,6 +84,10 @@ func (r *FakeExecutionWorkspacePoolReconciler) Reconcile(ctx context.Context, re
 		publishCapacity(pool, workspaces, configured)
 		return kit.PatchStatus(ctx, r, before, pool)
 	})
+	if err != nil || !owned {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: kit.HeartbeatPeriod}, nil
 }
 
 func publishCapacity(pool *api.ExecutionWorkspacePool, workspaces []api.ExecutionWorkspace, configured bool) {

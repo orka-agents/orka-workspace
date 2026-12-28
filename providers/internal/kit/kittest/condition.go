@@ -141,8 +141,8 @@ func providerConditionErrorsWithdrawMilestonesWithoutClaimingAbsence[R any, P ki
 				}
 			}
 			wrapped := &conditionUnavailableClient{Client: f.Client, journal: f.Journals(f.Client).Key(f.Request.Key)}
-			if _, err := f.Reconciler(wrapped).Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(workspace)}); err == nil {
-				t.Fatal("backend outage was hidden")
+			if result, err := f.Reconciler(wrapped).Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(workspace)}); err == nil || !result.IsZero() {
+				t.Fatalf("backend outage was hidden or scheduled outside the error backoff: %+v, %v", result, err)
 			}
 			workspace = f.AssertConditions(t, metav1.ConditionUnknown, metav1.ConditionFalse)
 			if workspace.Status.Allocation == nil || workspace.Status.Allocation.Identity != identity || workspace.Status.Allocation.State != sdk.AllocationPending || workspace.Status.Allocation.Startup != nil {
