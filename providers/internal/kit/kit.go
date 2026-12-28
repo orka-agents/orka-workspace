@@ -138,7 +138,7 @@ func RuntimeNamespace(request sdk.WorkloadRequest) string {
 // Empty returns a new zero object of the same kind. Reads must never decode
 // into a populated object: absent map entries would survive.
 func Empty[T client.Object](object T) T {
-	empty, _ := reflect.New(reflect.TypeOf(object).Elem()).Interface().(T)
+	empty, _ := reflect.TypeAssert[T](reflect.New(reflect.TypeOf(object).Elem()))
 	return empty
 }
 

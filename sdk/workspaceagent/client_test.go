@@ -72,7 +72,7 @@ func TestClientValidatesTLSWithConfiguredCA(t *testing.T) {
 		t.Fatalf("parse server certificate: %v", err)
 	}
 	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
-	customTransport := http.DefaultTransport.(*http.Transport).Clone() //nolint:forcetypeassert
+	customTransport := http.DefaultTransport.(*http.Transport).Clone()
 	client, err := NewClient(ClientConfig{
 		Endpoint:   server.URL,
 		CAData:     caPEM,

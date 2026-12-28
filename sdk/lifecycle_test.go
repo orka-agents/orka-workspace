@@ -37,11 +37,11 @@ func TestStartupEvidenceBindsExactRequestAndInstance(t *testing.T) {
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
-			copy := observation
+			changed := observation
 			evidence := *observation.Startup
-			copy.Startup = &evidence
-			mutate(&copy)
-			if err := ValidateStartup(request, copy); err == nil {
+			changed.Startup = &evidence
+			mutate(&changed)
+			if err := ValidateStartup(request, changed); err == nil {
 				t.Fatal("accepted invalid startup evidence")
 			}
 		})
@@ -103,13 +103,13 @@ func TestRuntimeRequestRejectsPreBootstrapCredentialAccess(t *testing.T) {
 		"different image": func(p *corev1.PodSpec) { p.Containers[0].Image = "different" },
 	} {
 		t.Run(name, func(t *testing.T) {
-			copy := request
+			changed := request
 			runtime := *request.Runtime
-			copy.Runtime = &runtime
-			copy.Runtime.Template = *request.Runtime.Template.DeepCopy()
-			mutate(&copy.Runtime.Template.Spec)
-			copy.Revision, _ = WorkloadRevision(copy)
-			if err := copy.Validate(); err == nil {
+			changed.Runtime = &runtime
+			changed.Runtime.Template = *request.Runtime.Template.DeepCopy()
+			mutate(&changed.Runtime.Template.Spec)
+			changed.Revision, _ = WorkloadRevision(changed)
+			if err := changed.Validate(); err == nil {
 				t.Fatal("accepted unbound runtime or credential access")
 			}
 		})

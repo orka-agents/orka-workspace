@@ -203,51 +203,73 @@ func (r *CheckpointReconciler) selectSource(ctx context.Context, d *Lifecycle, c
 	if err := d.Marked(workspace, cm, record); err != nil {
 		return ctrl.Result{}, err
 	}
-	selected, ref, wait := selectCheckpoint(checkpoint, workspace, record)
-	if wait != nil {
-		return r.phase(ctx, checkpoint, wait.phase, wait.reason, wait.message)
+	switch source := selectCheckpoint(checkpoint, workspace, record).(type) {
+	case notReady:
+		return r.phase(ctx, checkpoint, source.phase, source.reason, source.message)
+	case retained:
+		return r.export(ctx, d, checkpoint, workspace, source)
 	}
-	_, artifact, err := d.readCatalogReference(ctx, checkpoint.Namespace, ref)
+	return ctrl.Result{}, nil
+}
+
+// export freezes one retained artifact as the checkpoint's own.
+func (r *CheckpointReconciler) export(ctx context.Context, d *Lifecycle, checkpoint *api.ExecutionWorkspaceCheckpoint, workspace *api.ExecutionWorkspace, source retained) (ctrl.Result, error) {
+	_, artifact, err := d.readCatalogReference(ctx, checkpoint.Namespace, source.catalog)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if artifact.ClassBinding != workspace.Spec.ClassBinding || artifact.ProviderBinding != workspace.Spec.ProviderBinding || !artifact.Owners[workspaceArtifactOwner(kit.KeyOf(workspace))] || !reflect.DeepEqual(artifact.Checkpoint, *selected) {
+	if artifact.ClassBinding != workspace.Spec.ClassBinding || artifact.ProviderBinding != workspace.Spec.ProviderBinding || !artifact.Owners[workspaceArtifactOwner(kit.KeyOf(workspace))] || !reflect.DeepEqual(artifact.Checkpoint, *source.checkpoint) {
 		return r.phase(ctx, checkpoint, phaseFailed, "ArtifactUnavailable", "the exact source no longer owns the verified Data artifact")
 	}
 	// The exact UID index freezes selection before the public digest or
 	// retained reference is published. A retry cannot choose newer data.
-	if err := r.createExport(ctx, checkpoint, provider.UID, ref); err != nil {
+	if err := r.createExport(ctx, checkpoint, workspace.Spec.ProviderBinding.UID, source.catalog); err != nil {
 		return ctrl.Result{}, err
 	}
 	describe(checkpoint, artifact)
 	return r.phase(ctx, checkpoint, phasePending, "CapturingReference", "recorded the immutable Data checkpoint selected for export")
 }
 
-// notReady explains why a source has no artifact to export yet, or ever.
-type notReady struct{ phase, reason, message string }
+// exportSource is what a source workspace offers a checkpoint.
+//
+//sumtype:decl
+type exportSource interface{ exportSource() }
 
-func selectCheckpoint(checkpoint *api.ExecutionWorkspaceCheckpoint, workspace *api.ExecutionWorkspace, record *journalRecord) (*checkpointRecord, *catalogReference, *notReady) {
-	awaitingSuspension := &notReady{phasePending, "AwaitingSuspension", "waiting for idle DataOnly suspension; failed work requires explicit recovery"}
+type (
+	// retained is verified Data the source still owns.
+	retained struct {
+		checkpoint *checkpointRecord
+		catalog    *catalogReference
+	}
+	// notReady explains why there is no artifact to export yet, or ever.
+	notReady struct{ phase, reason, message string }
+)
+
+func (retained) exportSource() {}
+func (notReady) exportSource() {}
+
+func selectCheckpoint(checkpoint *api.ExecutionWorkspaceCheckpoint, workspace *api.ExecutionWorkspace, record *journalRecord) exportSource {
+	awaitingSuspension := notReady{phasePending, "AwaitingSuspension", "waiting for idle DataOnly suspension; failed work requires explicit recovery"}
 	failed := workspace.Status.State == api.ExecutionWorkspaceStateFailed || workspace.Status.State == api.ExecutionWorkspaceStateQuarantined
 	recovery := checkpoint.Spec.RecoverLastCheckpoint && failed
-	selected, ref := record.Checkpoint, record.CheckpointCatalog
-	if recovery && selected == nil {
-		selected, ref = record.InheritedCheckpoint, record.InheritedCatalog
+	source := retained{record.Checkpoint, record.CheckpointCatalog}
+	if recovery && source.checkpoint == nil {
+		source = retained{record.InheritedCheckpoint, record.InheritedCatalog}
 	}
 	idle := record.Operation == kit.OperationSuspend && record.Observation.State == sdk.AllocationStopped && record.Observation.RetainedData != nil &&
 		workspace.Spec.Attachment == nil && workspace.Status.State == api.ExecutionWorkspaceStateSuspended && workspace.Spec.DesiredState == api.ExecutionWorkspaceDesiredSuspended
 	switch {
 	case !record.SuspendEnabled:
-		return nil, nil, &notReady{phaseFailed, "UnsupportedSource", "checkpoint export requires a DataOnly workspace"}
+		return notReady{phaseFailed, "UnsupportedSource", "checkpoint export requires a DataOnly workspace"}
 	case failed && !recovery:
 		// A failed source never suspends again; only explicit recovery exports it.
-		return nil, nil, awaitingSuspension
-	case selected == nil || ref == nil:
-		return nil, nil, &notReady{phasePending, "AwaitingCheckpoint", "waiting for a verified Data checkpoint; attached work is never interrupted"}
+		return awaitingSuspension
+	case source.checkpoint == nil || source.catalog == nil:
+		return notReady{phasePending, "AwaitingCheckpoint", "waiting for a verified Data checkpoint; attached work is never interrupted"}
 	case !recovery && !idle:
-		return nil, nil, awaitingSuspension
+		return awaitingSuspension
 	default:
-		return selected, ref, nil
+		return source
 	}
 }
 
@@ -413,7 +435,7 @@ func (r *CheckpointReconciler) reconcileCatalog(ctx context.Context, d *Lifecycl
 func (r *CheckpointReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).Named("substrate-workspace-checkpoint").For(&api.ExecutionWorkspaceCheckpoint{}).
 		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, object client.Object) []reconcile.Request {
-			prefix := ""
+			var prefix string
 			switch {
 			case object.GetLabels()[exportLabel] != "" || controllerutil.ContainsFinalizer(object, exportProtectionFinalizer):
 				prefix = exportRequest

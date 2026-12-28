@@ -45,3 +45,7 @@ func TestProviderContract(t *testing.T) {
 		return f
 	})
 }
+
+func TestReadsPersistedRecords(t *testing.T) {
+	kittest.Persisted(t, journals(nil), "testdata/persisted-resumed.json")
+}

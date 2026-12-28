@@ -118,3 +118,7 @@ func TestDisabledProviderGenericFixtureWithdrawsReadinessWithOptionalWorkload(t 
 		})
 	}
 }
+
+func TestReadsPersistedRecords(t *testing.T) {
+	kittest.Persisted(t, journals(nil), "testdata/persisted-deleted.json")
+}

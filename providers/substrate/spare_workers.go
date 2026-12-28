@@ -139,7 +139,7 @@ func unclaimedSpare(pool *unstructured.Unstructured, profileUID string) bool {
 // startup checks after the claim.
 func (d *Lifecycle) spareEligible(ctx context.Context, record *journalRecord, pool *unstructured.Unstructured, workers []*pb.Worker, profileUID string) (bool, error) {
 	if len(workers) != 1 || !vacant(workers[0]) || verifySingleActorWorker(record, workers[0]) != nil || !maps.Equal(workers[0].GetLabels(), spareLabels(profileUID, pool.GetName())) {
-		return false, nil
+		return false, nil //nolint:nilerr // an unsuitable worker is an answer, not a failure
 	}
 	at := placementOf(workers[0])
 	assignments, err := d.assignments(ctx, at.Name)
@@ -213,55 +213,80 @@ func (d *Lifecycle) findSpare(ctx context.Context, record *journalRecord, profil
 // to a fresh pool. The journal records ClaimIssued before the claim and the
 // pool UID only after this record's own marker is observed on the pool.
 func (d *Lifecycle) claimSelectedSpare(ctx context.Context, cm *corev1.ConfigMap, record *journalRecord) error {
-	pool, doubt, err := d.claimSpare(ctx, cm, record)
+	outcome, err := d.claimSpare(ctx, cm, record)
 	if err != nil {
 		return err
 	}
-	if doubt == "" && pool.GetDeletionTimestamp() == nil && !runtimePoolMatches(pool, record) {
-		doubt = "the spare changed after the claim"
+	switch outcome := outcome.(type) {
+	case declined:
+		return d.abandonSpare(ctx, cm, record, outcome.reason)
+	case claimed:
+		if outcome.pool.GetDeletionTimestamp() == nil && !runtimePoolMatches(outcome.pool, record) {
+			return d.abandonSpare(ctx, cm, record, "the spare changed after the claim")
+		}
+		return d.bindRuntimePool(ctx, cm, record, outcome.pool)
 	}
-	if doubt != "" {
-		return d.abandonSpare(ctx, cm, record, doubt)
-	}
-	return d.bindRuntimePool(ctx, cm, record, pool)
+	return nil
 }
 
-// claimSpare returns the pool carrying this record's marker, or why this
-// record must not have it. Once a claim was issued, an unreadable pool is an
-// error: the claim may have applied.
-func (d *Lifecycle) claimSpare(ctx context.Context, cm *corev1.ConfigMap, record *journalRecord) (pool *unstructured.Unstructured, doubt string, err error) {
-	spare, marker := record.SpareWorker, claimMarker(cm, record)
-	pool = poolObject()
+// claimOutcome is whether a selected spare became this record's pool.
+//
+//sumtype:decl
+type claimOutcome interface{ claimOutcome() }
+
+type (
+	// claimed carries the pool that holds this record's marker.
+	claimed struct{ pool *unstructured.Unstructured }
+	// declined explains why this record must not have the spare.
+	declined struct{ reason string }
+)
+
+func (claimed) claimOutcome()  {}
+func (declined) claimOutcome() {}
+
+func doubt(reason string, cause error) declined {
+	return declined{reason: reason + ": " + cause.Error()}
+}
+
+// claimSpare claims the selected spare unless anything about it is doubtful.
+// Once a claim was issued, an unreadable pool is an error instead: the claim
+// may have applied.
+func (d *Lifecycle) claimSpare(ctx context.Context, cm *corev1.ConfigMap, record *journalRecord) (claimOutcome, error) {
+	spare, marker, pool := record.SpareWorker, claimMarker(cm, record), poolObject()
 	found, err := kit.Find(ctx, d.Client, poolKey(record), pool)
 	claim := pool.GetAnnotations()[spareClaimAnnotation]
 	switch {
 	case err != nil && spare.ClaimIssued:
-		return nil, "", err
+		return nil, err
 	case err != nil:
-		return nil, "the spare could not be read", nil
+		return doubt("the spare could not be read", err), nil
 	case !found:
-		return nil, "the spare disappeared", nil
+		return declined{"the spare disappeared"}, nil
 	case string(pool.GetUID()) != spare.UID || pool.GetDeletionTimestamp() != nil:
-		return nil, "the spare was replaced or is deleting", nil
+		return declined{"the spare was replaced or is deleting"}, nil
 	case claim == marker:
-		return pool, "", nil
+		return claimed{pool}, nil
 	case claim != "":
-		return nil, "another allocation claimed the spare", nil
+		return declined{"another allocation claimed the spare"}, nil
 	}
 	if actual, ok := poolSpecDigest(pool); !ok || actual != record.RuntimePool.Digest || !unclaimedSpare(pool, spare.ProfileUID) || pool.GetAnnotations()[spareSourceAnnotation] != string(record.Placement.UID) {
-		return nil, "the spare changed", nil
+		return declined{"the spare changed"}, nil
 	}
 	workers, err := d.namespaceWorkers(ctx, record.Placement.Namespace)
 	if err != nil {
-		return nil, "its worker could not be listed", nil
+		return doubt("its worker could not be listed", err), nil
 	}
-	if eligible, err := d.spareEligible(ctx, record, pool, workers[pool.GetName()], spare.ProfileUID); err != nil || !eligible {
-		return nil, "its worker is not active and empty", nil
+	eligible, err := d.spareEligible(ctx, record, pool, workers[pool.GetName()], spare.ProfileUID)
+	if err != nil {
+		return doubt("its worker could not be verified", err), nil
+	}
+	if !eligible {
+		return declined{"its worker is not active and empty"}, nil
 	}
 	if !spare.ClaimIssued {
 		spare.ClaimIssued = true
 		if err := d.Save(ctx, cm, record); err != nil {
-			return nil, "", err
+			return nil, err
 		}
 	}
 	return d.issueClaim(ctx, record, pool, marker)
@@ -269,26 +294,26 @@ func (d *Lifecycle) claimSpare(ctx context.Context, cm *corev1.ConfigMap, record
 
 // issueClaim writes the claim. The read resourceVersion is the precondition:
 // two claims, or a claim and the replenisher's delete, can never both apply.
-func (d *Lifecycle) issueClaim(ctx context.Context, record *journalRecord, pool *unstructured.Unstructured, marker string) (*unstructured.Unstructured, string, error) {
+func (d *Lifecycle) issueClaim(ctx context.Context, record *journalRecord, pool *unstructured.Unstructured, marker string) (claimOutcome, error) {
 	pool.SetLabels(maps.Clone(record.RuntimePoolLabels))
 	pool.SetOwnerReferences([]metav1.OwnerReference{anchorOwner(record)})
 	annotations := maps.Clone(pool.GetAnnotations())
 	annotations[spareClaimAnnotation] = marker
 	pool.SetAnnotations(annotations)
 	if d.Client.Update(ctx, pool) == nil {
-		return pool, "", nil
+		return claimed{pool}, nil
 	}
 	current := poolObject()
 	found, err := kit.Find(ctx, d.Client, poolKey(record), current)
 	switch {
 	case err != nil:
-		return nil, "", err
+		return nil, err
 	case !found:
-		return nil, "the spare disappeared", nil
+		return declined{"the spare disappeared"}, nil
 	case string(current.GetUID()) != record.SpareWorker.UID || current.GetAnnotations()[spareClaimAnnotation] != marker:
-		return nil, "the claim did not apply", nil
+		return declined{"the claim did not apply"}, nil
 	default:
-		return current, "", nil
+		return claimed{current}, nil
 	}
 }
 

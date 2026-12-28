@@ -1,0 +1,149 @@
+{
+ "configMaps": [
+  {
+   "data": {
+    "record.json": "{\"version\":\"fake.workspace.journal.v2\",\"request\":{\"sequence\":1,\"key\":{\"namespace\":\"conformance\",\"name\":\"fixture\",\"workspaceUID\":\"conformance-workspace\",\"providerUID\":\"conformance-provider\"},\"revision\":\"sha256:322b66c2bdf57fcb26b7493cc0635261915c7980b47504c3b93f8d1d036745b7\",\"image\":\"fixture.invalid/status-only@sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"command\":[\"/fixture-supervisor\"],\"args\":[\"conformance-class\",\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"],\"resources\":{},\"runtime\":{\"bootstrapPort\":8080,\"poolBinding\":{\"name\":\"pool\",\"uid\":\"pool-uid\",\"generation\":1,\"profileHash\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\"},\"classBinding\":{\"name\":\"fixture\",\"uid\":\"conformance-class\",\"generation\":1,\"profileHash\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"protocol\":\"orka.harness.v2\",\"containerName\":\"supervisor\",\"template\":{\"metadata\":{\"namespace\":\"conformance\",\"labels\":{\"fixture\":\"supervisor\"}},\"spec\":{\"containers\":[{\"name\":\"supervisor\",\"image\":\"fixture.invalid/status-only@sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"command\":[\"/fixture-supervisor\"],\"args\":[\"conformance-class\",\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"],\"ports\":[{\"containerPort\":8080}],\"resources\":{}}],\"restartPolicy\":\"Never\",\"automountServiceAccountToken\":false}}}},\"observation\":{\"sequence\":1,\"key\":{\"namespace\":\"conformance\",\"name\":\"fixture\",\"workspaceUID\":\"conformance-workspace\",\"providerUID\":\"conformance-provider\"},\"identity\":{\"allocationID\":\"fake-10db86e4bec4c9b53021a966a1ce8685\",\"instanceID\":\"fake-6acb1cde9676669730617f5906b1977b\",\"requestRevision\":\"sha256:322b66c2bdf57fcb26b7493cc0635261915c7980b47504c3b93f8d1d036745b7\"},\"state\":\"Deleted\",\"disposition\":{\"compute\":\"Deleted\",\"accessCredentials\":\"NotApplicable\",\"ephemeralSecrets\":\"NotApplicable\",\"workspaceData\":\"Deleted\",\"persistentVolumes\":\"Retained\",\"checkpoints\":\"Deleted\",\"providerResources\":\"Deleted\"}},\"operation\":\"delete\",\"deletionPolicy\":{\"providerResources\":\"Delete\",\"persistentVolumes\":\"Retain\",\"checkpoints\":\"Delete\"},\"pod\":{\"namespace\":\"conformance\",\"name\":\"fake-6acb1cde9676669730617f5906b1977b\",\"uid\":\"uid-fake-6acb1cde9676669730617f5906b1977b\"},\"createIssued\":true}"
+   },
+   "metadata": {
+    "finalizers": [
+     "fake.workspace.orka.ai/journal-protection"
+    ],
+    "labels": {
+     "fake.workspace.orka.ai/journal": "v2"
+    },
+    "name": "fake-workspace-dd2662d0903f8b136e52e0379cca5694fff93a68",
+    "namespace": "conformance",
+    "ownerReferences": [
+     {
+      "apiVersion": "workspace.orka.ai/v1alpha1",
+      "kind": "ExecutionWorkspace",
+      "name": "fixture",
+      "uid": "conformance-workspace"
+     }
+    ],
+    "resourceVersion": "9"
+   }
+  }
+ ],
+ "workspaces": [
+  {
+   "metadata": {
+    "annotations": {
+     "fake.workspace.orka.ai/journal-required": "fake-10db86e4bec4c9b53021a966a1ce8685"
+    },
+    "generation": 2,
+    "name": "fixture",
+    "namespace": "conformance",
+    "resourceVersion": "4",
+    "uid": "conformance-workspace"
+   },
+   "spec": {
+    "classBinding": {
+     "generation": 1,
+     "name": "fixture",
+     "profileHash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "uid": "conformance-class"
+    },
+    "coreAdmission": {
+     "admittedGeneration": 2,
+     "classBinding": {
+      "generation": 1,
+      "name": "fixture",
+      "profileHash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "uid": "conformance-class"
+     },
+     "providerBinding": {
+      "generation": 1,
+      "name": "fake",
+      "uid": "conformance-provider"
+     }
+    },
+    "desiredState": "Ready",
+    "lifecycle": {
+     "allowedOnDetach": null,
+     "defaultOnDetach": "",
+     "deletionPolicy": {
+      "checkpoints": "",
+      "persistentVolumes": "",
+      "providerResources": ""
+     },
+     "detachTimeout": "0s"
+    },
+    "mode": "",
+    "providerBinding": {
+     "generation": 1,
+     "name": "fake",
+     "uid": "conformance-provider"
+    },
+    "slot": "",
+    "workload": {
+     "args": [
+      "conformance-class",
+      "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     ],
+     "command": [
+      "/fixture-supervisor"
+     ],
+     "image": "fixture.invalid/status-only@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+     "key": {
+      "name": "fixture",
+      "namespace": "conformance",
+      "providerUID": "conformance-provider",
+      "workspaceUID": "conformance-workspace"
+     },
+     "resources": {},
+     "revision": "sha256:322b66c2bdf57fcb26b7493cc0635261915c7980b47504c3b93f8d1d036745b7",
+     "runtime": {
+      "bootstrapPort": 8080,
+      "classBinding": {
+       "generation": 1,
+       "name": "fixture",
+       "profileHash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "uid": "conformance-class"
+      },
+      "containerName": "supervisor",
+      "poolBinding": {
+       "generation": 1,
+       "name": "pool",
+       "profileHash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+       "uid": "pool-uid"
+      },
+      "protocol": "orka.harness.v2",
+      "template": {
+       "metadata": {
+        "labels": {
+         "fixture": "supervisor"
+        },
+        "namespace": "conformance"
+       },
+       "spec": {
+        "automountServiceAccountToken": false,
+        "containers": [
+         {
+          "args": [
+           "conformance-class",
+           "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "command": [
+           "/fixture-supervisor"
+          ],
+          "image": "fixture.invalid/status-only@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+          "name": "supervisor",
+          "ports": [
+           {
+            "containerPort": 8080
+           }
+          ],
+          "resources": {}
+         }
+        ],
+        "restartPolicy": "Never"
+       }
+      }
+     },
+     "sequence": 1
+    }
+   }
+  }
+ ]
+}

@@ -41,9 +41,9 @@ func suspendedSource(t *testing.T) (client.Client, *nativeFixture, sdk.WorkloadR
 	}
 	return c, native, request, stopped
 }
-func newCheckpoint(t *testing.T, c client.Client, request sdk.WorkloadRequest, recover bool) *api.ExecutionWorkspaceCheckpoint {
+func newCheckpoint(t *testing.T, c client.Client, request sdk.WorkloadRequest, recovery bool) *api.ExecutionWorkspaceCheckpoint {
 	t.Helper()
-	cp := &api.ExecutionWorkspaceCheckpoint{ObjectMeta: metav1.ObjectMeta{Namespace: request.Key.Namespace, Name: "backup", UID: "checkpoint-uid", Generation: 1}, Spec: api.ExecutionWorkspaceCheckpointSpec{WorkspaceRef: api.ObjectIdentityReference{Name: request.Key.Name, UID: request.Key.WorkspaceUID}, RecoverLastCheckpoint: recover}}
+	cp := &api.ExecutionWorkspaceCheckpoint{ObjectMeta: metav1.ObjectMeta{Namespace: request.Key.Namespace, Name: "backup", UID: "checkpoint-uid", Generation: 1}, Spec: api.ExecutionWorkspaceCheckpointSpec{WorkspaceRef: api.ObjectIdentityReference{Name: request.Key.Name, UID: request.Key.WorkspaceUID}, RecoverLastCheckpoint: recovery}}
 	if err := c.Create(t.Context(), cp); err != nil {
 		t.Fatal(err)
 	}
@@ -304,8 +304,8 @@ func TestCheckpointCatalogLossClosesImportAndSourceCleanup(t *testing.T) {
 }
 
 func TestCheckpointExportDoesNotInterruptWorkAndRequiresExplicitRecovery(t *testing.T) {
-	for _, recover := range []bool{false, true} {
-		t.Run(fmt.Sprintf("recover=%v", recover), func(t *testing.T) {
+	for _, recovery := range []bool{false, true} {
+		t.Run(fmt.Sprintf("recover=%v", recovery), func(t *testing.T) {
 			c, native, source, _ := suspendedSource(t)
 			w := &api.ExecutionWorkspace{}
 			if err := c.Get(t.Context(), kit.WorkspaceKey(source.Key), w); err != nil {
@@ -320,8 +320,8 @@ func TestCheckpointExportDoesNotInterruptWorkAndRequiresExplicitRecovery(t *test
 			if err := c.Status().Update(t.Context(), w); err != nil {
 				t.Fatal(err)
 			}
-			cp := newCheckpoint(t, c, source, recover)
-			if recover {
+			cp := newCheckpoint(t, c, source, recovery)
+			if recovery {
 				exportReady(t, c, native, cp)
 			} else {
 				for range 4 {

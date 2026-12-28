@@ -242,7 +242,7 @@ func (d *Lifecycle) exactPodLost(ctx context.Context, record *journalRecord) err
 	}
 	pod := &corev1.Pod{}
 	found, err := kit.Find(ctx, d.Client, types.NamespacedName{Namespace: record.Pod.Namespace, Name: record.Pod.Name}, pod)
-	reason := ""
+	var reason string
 	switch {
 	case err != nil:
 		return err

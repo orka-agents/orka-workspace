@@ -24,6 +24,7 @@ This builds, vets, and race-tests both Go modules, regenerates the shared API in
 | `providers/fake` | Pod materialization, persistent journal, separate binary and deployment |
 | `providers/sandbox` | Agent Sandbox allocation, exact Pod/PVC evidence, data-only suspension |
 | `providers/substrate` | Native ACP actor lifecycle, sealed bootstrap evidence, data-only capture |
+| `providers/internal/kit` | Journal, reconcile pass, admission and protection shared by every provider |
 | `docs/adr` | Ownership, startup/retirement, configuration/trust, and compatibility decisions |
 
 The `sdk` import retains the Go package name `workspaceprovider` to keep consumer changes mechanical. `providers/go.mod` uses a local replacement for development; it is not part of the shared module's dependency graph.

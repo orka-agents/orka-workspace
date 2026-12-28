@@ -37,12 +37,12 @@ func TestTypesRegisterAndDeepCopy(t *testing.T) {
 		Suspend:   &SandboxSuspendPolicy{Mode: SandboxSuspendModeDataOnly, Volume: SandboxDurableVolume{Capacity: "1Gi", AccessModes: []string{"ReadWriteOnce"}}},
 		Retention: &RetentionPolicy{MaxSuspendedWorkspaces: &limit},
 	}}
-	copy := original.DeepCopy()
-	copy.Labels["owner"] = "copy"
-	copy.Spec.Suspend.Volume.AccessModes[0] = "ReadWriteMany"
-	*copy.Spec.Retention.MaxSuspendedWorkspaces = 9
+	copied := original.DeepCopy()
+	copied.Labels["owner"] = "copy"
+	copied.Spec.Suspend.Volume.AccessModes[0] = "ReadWriteMany"
+	*copied.Spec.Retention.MaxSuspendedWorkspaces = 9
 	if original.Labels["owner"] != "original" || original.Spec.Suspend.Volume.AccessModes[0] != "ReadWriteOnce" || *original.Spec.Retention.MaxSuspendedWorkspaces != 2 {
-		t.Fatal("deep copy shares mutable profile data")
+		t.Fatal("deep copied shares mutable profile data")
 	}
 }
 

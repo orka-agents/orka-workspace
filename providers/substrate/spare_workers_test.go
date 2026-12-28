@@ -10,7 +10,6 @@ import (
 
 	"github.com/orka-agents/orka-workspace/providers/internal/kit"
 
-	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
 	profile "github.com/orka-agents/orka-workspace/providers/substrate/api/v1alpha1"
 	pb "github.com/orka-agents/orka-workspace/providers/substrate/nativepb"
@@ -657,11 +656,11 @@ func TestSpareWorkerJournalValidation(t *testing.T) {
 		"released bound": func(r *journalRecord) { r.SpareWorker.Released = true },
 		"create issued":  func(r *journalRecord) { r.RuntimePool.CreateIssued = true },
 	} {
-		copy := *record
+		changed := *record
 		spare := *record.SpareWorker
-		copy.SpareWorker = &spare
-		mutate(&copy)
-		data, err := json.Marshal(&copy)
+		changed.SpareWorker = &spare
+		mutate(&changed)
+		data, err := json.Marshal(&changed)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -687,7 +686,7 @@ func TestSpareWorkerEmptyAnnotationLoggedOnce(t *testing.T) {
 	logger := funcr.New(func(prefix, args string) {
 		logs = append(logs, prefix+args)
 	}, funcr.Options{})
-	ctx := ctrl.LoggerInto(t.Context(), logr.Logger(logger))
+	ctx := ctrl.LoggerInto(t.Context(), logger)
 	r := &SpareWorkerReplenisher{}
 	item := &profile.SubstrateWorkspaceProfile{
 		ObjectMeta: metav1.ObjectMeta{

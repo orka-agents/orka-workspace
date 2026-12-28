@@ -183,17 +183,8 @@ func defaultEmbeddedContainer(container *corev1.EphemeralContainerCommon) {
 }
 
 func (r WorkloadRequest) Validate() error {
-	if r.RestoreFrom != nil && (r.RestoreFrom.Name == "" || r.RestoreFrom.UID == "" || !validDigest(r.RestoreFrom.Digest)) {
-		return fmt.Errorf("restore requires exact checkpoint name, UID and digest")
-	}
-	if r.Sequence < 1 || (r.Sequence == 1) != (r.PreviousInstance == nil) {
-		return fmt.Errorf("first workload sequence must be one; replacements require the previous instance")
-	}
-	if r.PreviousInstance != nil && !r.PreviousInstance.Valid() {
-		return ErrStaleIdentity
-	}
-	if r.RetainedData != nil && (r.PreviousInstance == nil || r.RetainedData.SourceInstance != *r.PreviousInstance || !r.RetainedData.Valid()) {
-		return fmt.Errorf("cold resume requires retained data from the exact previous instance")
+	if err := r.validateLineage(); err != nil {
+		return err
 	}
 	if err := r.Key.Validate(); err != nil {
 		return err
@@ -201,14 +192,8 @@ func (r WorkloadRequest) Validate() error {
 	if err := validatePinnedImage(r.Image); err != nil {
 		return err
 	}
-	if r.ParametersRef != nil && (r.ParametersRef.Group == "" || r.ParametersRef.Kind == "" || r.ParametersRef.Name == "") {
-		return fmt.Errorf("parameter reference requires group, kind and name")
-	}
-	if (r.ParametersRef == nil) != (r.ParametersBinding == nil) {
-		return fmt.Errorf("parameter reference and immutable binding must be supplied together")
-	}
-	if r.ParametersBinding != nil && (r.ParametersBinding.Name != r.ParametersRef.Name || !validBinding(*r.ParametersBinding)) {
-		return fmt.Errorf("parameter binding must pin the referenced name, UID, generation and profile hash")
+	if err := r.validateParameters(); err != nil {
+		return err
 	}
 	if r.Runtime != nil {
 		if err := r.validateRuntime(); err != nil {
@@ -221,6 +206,36 @@ func (r WorkloadRequest) Validate() error {
 	}
 	if r.Revision != revision {
 		return ErrRequestConflict
+	}
+	return nil
+}
+
+// validateLineage checks what this sequence continues or restores.
+func (r WorkloadRequest) validateLineage() error {
+	if r.RestoreFrom != nil && (r.RestoreFrom.Name == "" || r.RestoreFrom.UID == "" || !validDigest(r.RestoreFrom.Digest)) {
+		return fmt.Errorf("restore requires exact checkpoint name, UID and digest")
+	}
+	if r.Sequence < 1 || (r.Sequence == 1) != (r.PreviousInstance == nil) {
+		return fmt.Errorf("first workload sequence must be one; replacements require the previous instance")
+	}
+	if r.PreviousInstance != nil && !r.PreviousInstance.Valid() {
+		return ErrStaleIdentity
+	}
+	if r.RetainedData != nil && (r.PreviousInstance == nil || r.RetainedData.SourceInstance != *r.PreviousInstance || !r.RetainedData.Valid()) {
+		return fmt.Errorf("cold resume requires retained data from the exact previous instance")
+	}
+	return nil
+}
+
+func (r WorkloadRequest) validateParameters() error {
+	if r.ParametersRef != nil && (r.ParametersRef.Group == "" || r.ParametersRef.Kind == "" || r.ParametersRef.Name == "") {
+		return fmt.Errorf("parameter reference requires group, kind and name")
+	}
+	if (r.ParametersRef == nil) != (r.ParametersBinding == nil) {
+		return fmt.Errorf("parameter reference and immutable binding must be supplied together")
+	}
+	if r.ParametersBinding != nil && (r.ParametersBinding.Name != r.ParametersRef.Name || !validBinding(*r.ParametersBinding)) {
+		return fmt.Errorf("parameter binding must pin the referenced name, UID, generation and profile hash")
 	}
 	return nil
 }
@@ -277,51 +292,76 @@ func (r WorkloadRequest) validateRuntime() error {
 	if pod.AutomountServiceAccountToken == nil || *pod.AutomountServiceAccountToken {
 		return fmt.Errorf("runtime must explicitly disable ServiceAccount token mounting")
 	}
-	found := false
-	for _, container := range append(append([]corev1.Container(nil), pod.InitContainers...), pod.Containers...) {
-		if err := validatePinnedImage(container.Image); err != nil {
-			return fmt.Errorf("runtime container %q: %w", container.Name, err)
-		}
-		if len(container.EnvFrom) != 0 {
-			return fmt.Errorf("runtime environment sources must be resolved before allocation")
-		}
-		for _, env := range container.Env {
-			if env.ValueFrom != nil && (env.ValueFrom.SecretKeyRef != nil || env.ValueFrom.ConfigMapKeyRef != nil || env.ValueFrom.FileKeyRef != nil) {
-				return fmt.Errorf("runtime environment cannot resolve mutable configuration or credentials")
-			}
+	for _, container := range slices.Concat(pod.InitContainers, pod.Containers) {
+		if err := validatePublicContainer(container); err != nil {
+			return err
 		}
 	}
-	for _, container := range pod.Containers {
-		if container.Name != runtime.ContainerName {
-			continue
-		}
-		found = true
-		if container.Image != r.Image || !apiequality.Semantic.DeepEqual(container.Command, r.Command) ||
-			!apiequality.Semantic.DeepEqual(container.Args, r.Args) || !apiequality.Semantic.DeepEqual(container.Resources, r.Resources) {
-			return fmt.Errorf("runtime container must match the frozen image, command, arguments and resources")
-		}
-	}
-	if !found {
-		return fmt.Errorf("runtime container is missing from the template")
+	if err := r.validateSupervisor(); err != nil {
+		return err
 	}
 	for _, volume := range pod.Volumes {
-		if volumeUsesSecret(volume.VolumeSource) || volume.ConfigMap != nil {
-			return fmt.Errorf("runtime cannot reference credential Secrets or mutable configuration before bootstrap")
+		if err := validatePublicVolume(volume); err != nil {
+			return err
 		}
-		if volume.Image != nil {
-			if err := validatePinnedImage(volume.Image.Reference); err != nil {
-				return fmt.Errorf("runtime image volume %q: %w", volume.Name, err)
-			}
+	}
+	return nil
+}
+
+// validateSupervisor matches the runtime container to the frozen request.
+func (r WorkloadRequest) validateSupervisor() error {
+	containers := r.Runtime.Template.Spec.Containers
+	at := slices.IndexFunc(containers, func(container corev1.Container) bool { return container.Name == r.Runtime.ContainerName })
+	if at < 0 {
+		return fmt.Errorf("runtime container is missing from the template")
+	}
+	type definition struct {
+		Image         string
+		Command, Args []string
+		Resources     corev1.ResourceRequirements
+	}
+	container := containers[at]
+	if !apiequality.Semantic.DeepEqual(definition{container.Image, container.Command, container.Args, container.Resources}, definition{r.Image, r.Command, r.Args, r.Resources}) {
+		return fmt.Errorf("runtime container must match the frozen image, command, arguments and resources")
+	}
+	return nil
+}
+
+// validatePublicContainer rejects mutable images and environment that would
+// resolve credentials or configuration after admission.
+func validatePublicContainer(container corev1.Container) error {
+	if err := validatePinnedImage(container.Image); err != nil {
+		return fmt.Errorf("runtime container %q: %w", container.Name, err)
+	}
+	if len(container.EnvFrom) != 0 {
+		return fmt.Errorf("runtime environment sources must be resolved before allocation")
+	}
+	for _, env := range container.Env {
+		if source := env.ValueFrom; source != nil && (source.SecretKeyRef != nil || source.ConfigMapKeyRef != nil || source.FileKeyRef != nil) {
+			return fmt.Errorf("runtime environment cannot resolve mutable configuration or credentials")
 		}
-		if volume.Projected != nil {
-			for _, source := range volume.Projected.Sources {
-				// Only downward metadata belongs in public allocation intent.
-				// Reject unknown or mixed sources as well as credential/config
-				// projections, including certificate and trust-bundle rotation.
-				if source.DownwardAPI == nil || !apiequality.Semantic.DeepEqual(source, corev1.VolumeProjection{DownwardAPI: source.DownwardAPI}) {
-					return fmt.Errorf("runtime projected volumes allow only downward API metadata before bootstrap")
-				}
-			}
+	}
+	return nil
+}
+
+func validatePublicVolume(volume corev1.Volume) error {
+	if volumeUsesSecret(volume.VolumeSource) || volume.ConfigMap != nil {
+		return fmt.Errorf("runtime cannot reference credential Secrets or mutable configuration before bootstrap")
+	}
+	if volume.Image != nil {
+		if err := validatePinnedImage(volume.Image.Reference); err != nil {
+			return fmt.Errorf("runtime image volume %q: %w", volume.Name, err)
+		}
+	}
+	if volume.Projected == nil {
+		return nil
+	}
+	for _, source := range volume.Projected.Sources {
+		// Only downward metadata belongs in public allocation intent. Reject
+		// unknown or mixed sources as well as credential and configuration
+		// projections, including certificate and trust-bundle rotation.
+		if source.DownwardAPI == nil || !apiequality.Semantic.DeepEqual(source, corev1.VolumeProjection{DownwardAPI: source.DownwardAPI}) {
+			return fmt.Errorf("runtime projected volumes allow only downward API metadata before bootstrap")
 		}
 	}
 	return nil
@@ -486,10 +526,14 @@ func ValidateStartup(request WorkloadRequest, observed AllocationObservation) er
 	case evidence.Process != nil && (evidence.Pod != nil || !evidence.Process.complete()):
 		return fmt.Errorf("native startup requires exact process, worker and sealed challenge identities")
 	}
+	return evidence.validateVolumes()
+}
+
+func (e *StartupEvidence) validateVolumes() error {
 	volumes := map[string]bool{}
-	for _, volume := range evidence.PersistentVolumes {
+	for _, volume := range e.PersistentVolumes {
 		exact := volume.VolumeName != "" && volume.Claim.complete() && volume.Volume.Name != "" && volume.Volume.UID != ""
-		if !exact || volumes[volume.VolumeName] || evidence.Pod == nil || volume.Claim.Namespace != evidence.Pod.Namespace {
+		if !exact || volumes[volume.VolumeName] || e.Pod == nil || volume.Claim.Namespace != e.Pod.Namespace {
 			return fmt.Errorf("persistent volume evidence requires unique mounts and exact claim/volume identities")
 		}
 		volumes[volume.VolumeName] = true

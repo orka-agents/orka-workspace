@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -89,7 +90,7 @@ func requireSandboxRunning(t *testing.T, c client.Client, request workspaceprovi
 
 func TestSandboxSuspendedCapacityZeroAndPendingOccupancy(t *testing.T) {
 	for _, limit := range []int32{0, 1} {
-		t.Run(string(rune('0'+limit)), func(t *testing.T) {
+		t.Run(fmt.Sprint(limit), func(t *testing.T) {
 			c, request := fixture(t, true)
 			request = cappedSandboxRequest(t, c, request, limit)
 			first := ready(t, c, request)

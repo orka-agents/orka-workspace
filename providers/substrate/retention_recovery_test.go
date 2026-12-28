@@ -32,12 +32,12 @@ func TestMissingRetentionLedgerRejectsUnreadableJournalBeforeCapture(t *testing.
 			case "oversized record":
 				object.Data[kit.JournalDataKey] = strings.Repeat(" ", kit.MaxJournalBytes+1)
 			case "unknown version", "invalid identity":
-				copy := *record
-				copy.Operation = "suspend"
+				changed := *record
+				changed.Operation = "suspend"
 				if corruption == "unknown version" {
-					copy.Version = "substrate.workspace.journal.future"
+					changed.Version = "substrate.workspace.journal.future"
 				}
-				raw, err := json.Marshal(&copy)
+				raw, err := json.Marshal(&changed)
 				if err != nil {
 					t.Fatal(err)
 				}

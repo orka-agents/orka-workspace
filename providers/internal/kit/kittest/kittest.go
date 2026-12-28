@@ -77,6 +77,7 @@ func Contract[R any, P kit.RecordPointer[R]](t *testing.T, newFixture New[R, P])
 		"JournalProtectionRetainsCorruptTerminalRecoveryRecord":               journalProtectionRetainsCorruptTerminalRecoveryRecord[R, P],
 		"ProviderConditionErrorsWithdrawMilestonesWithoutClaimingAbsence":     providerConditionErrorsWithdrawMilestonesWithoutClaimingAbsence[R, P],
 		"ProviderConditionFinalizedRejectsInvalidCleanupDisposition":          providerConditionFinalizedRejectsInvalidCleanupDisposition[R, P],
+		"ProviderConditionMilestonesAcrossAllocationAndCleanup":               providerConditionMilestonesAcrossAllocationAndCleanup[R, P],
 		"ProviderConditionsForNeverAllocatedDeletion":                         providerConditionsForNeverAllocatedDeletion[R, P],
 		"QuarantineStopAuthorizationStopsExactInstance":                       quarantineStopAuthorizationStopsExactInstance[R, P],
 		"ReconcileDoesNotAcknowledgeMismatchedAttachmentEpoch":                reconcileDoesNotAcknowledgeMismatchedAttachmentEpoch[R, P],

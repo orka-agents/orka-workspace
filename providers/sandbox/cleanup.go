@@ -26,6 +26,7 @@ func (d *Lifecycle) StopInstance(ctx context.Context, key sdk.AllocationKey, ide
 			return validateRuntimeVolumes(record.Request.Runtime)
 		case sdk.AllocationStopped:
 			return nil
+		case sdk.AllocationPending, sdk.AllocationReady:
 		}
 		if err := d.recoverIssued(ctx, cm, record); err != nil {
 			return err

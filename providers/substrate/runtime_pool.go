@@ -537,18 +537,15 @@ func (d *Lifecycle) prepareWorker(ctx context.Context, cm *corev1.ConfigMap, rec
 // deleteRuntimePool deletes only the record's own pool and waits for its
 // absence.
 func (d *Lifecycle) deleteRuntimePool(ctx context.Context, cm *corev1.ConfigMap, record *journalRecord) error {
-	if record.RuntimePool.UID == "" {
-		if spare := record.SpareWorker; spare != nil {
-			// An unbound claim: only this record's own marker makes the spare
-			// its pool. Otherwise nothing of this record's exists to delete.
-			if spare.Released || !spare.ClaimIssued {
-				return nil
-			}
-			if bound, err := d.bindRetiringSpare(ctx, cm, record); err != nil || !bound {
-				return err
-			}
-		} else if !record.RuntimePool.CreateIssued {
-			return nil
+	spare, unbound := record.SpareWorker, record.RuntimePool.UID == ""
+	switch {
+	case unbound && spare == nil && !record.RuntimePool.CreateIssued, unbound && spare != nil && (spare.Released || !spare.ClaimIssued):
+		return nil
+	case unbound && spare != nil:
+		// An unbound claim: only this record's own marker makes the spare its
+		// pool. Otherwise nothing of this record's exists to delete.
+		if bound, err := d.bindRetiringSpare(ctx, cm, record); err != nil || !bound {
+			return err
 		}
 	}
 	pool, err := d.runtimePool(ctx, record)

@@ -173,6 +173,7 @@ func (d *Lifecycle) StopInstance(ctx context.Context, key sdk.AllocationKey, ide
 			return validatePodStorage(record.Request)
 		case sdk.AllocationStopped:
 			return nil
+		case sdk.AllocationPending, sdk.AllocationReady:
 		}
 		if err := d.retire(ctx, cm, record, kit.OperationStop); err != nil {
 			return err

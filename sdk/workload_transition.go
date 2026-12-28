@@ -39,20 +39,8 @@ func ValidateWorkloadTransition(previous *WorkloadRequest, next WorkloadRequest,
 	if next.Sequence != previous.Sequence+1 || next.PreviousInstance == nil {
 		return ErrRequestConflict
 	}
-	if observed == nil || observed.Key != previous.Key || observed.Sequence != previous.Sequence ||
-		observed.Identity.RequestRevision != previous.Revision || !observed.Identity.Valid() ||
-		*next.PreviousInstance != observed.Identity {
-		return ErrStaleIdentity
-	}
-	if observed.State != AllocationStopped || observed.Startup != nil {
-		return ErrInstanceRunning
-	}
-	if requireRetainedData && (next.RetainedData == nil || observed.RetainedData == nil) {
-		return fmt.Errorf("cold resume requires verified retained data")
-	}
-	retained := observed.RetainedData
-	if !sameValue(retained, next.RetainedData) || retained != nil && (!retained.Valid() || retained.SourceInstance != observed.Identity) {
-		return fmt.Errorf("retained data does not match the exact stopped instance")
+	if err := validateStopped(*previous, next, observed, requireRetainedData); err != nil {
+		return err
 	}
 	// A workload incarnation may rotate its pool and bootstrap material. Class
 	// identity and provider parameters remain frozen for the workspace lifetime.
@@ -159,4 +147,24 @@ func SuspendOrStop(ctx context.Context, driver SuspendableLifecycle, key Allocat
 		return observed, true, fmt.Errorf("fallback stop after an expired suspend authorization published retained data")
 	}
 	return observed, true, err
+}
+
+// validateStopped proves next continues the exact instance that stopped.
+func validateStopped(previous, next WorkloadRequest, observed *AllocationObservation, requireRetainedData bool) error {
+	if observed == nil || observed.Key != previous.Key || observed.Sequence != previous.Sequence ||
+		observed.Identity.RequestRevision != previous.Revision || !observed.Identity.Valid() ||
+		*next.PreviousInstance != observed.Identity {
+		return ErrStaleIdentity
+	}
+	if observed.State != AllocationStopped || observed.Startup != nil {
+		return ErrInstanceRunning
+	}
+	if requireRetainedData && (next.RetainedData == nil || observed.RetainedData == nil) {
+		return fmt.Errorf("cold resume requires verified retained data")
+	}
+	retained := observed.RetainedData
+	if !sameValue(retained, next.RetainedData) || retained != nil && (!retained.Valid() || retained.SourceInstance != observed.Identity) {
+		return fmt.Errorf("retained data does not match the exact stopped instance")
+	}
+	return nil
 }

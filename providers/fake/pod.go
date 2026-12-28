@@ -165,7 +165,7 @@ func (d *Lifecycle) observePod(ctx context.Context, record *journalRecord) error
 		return err
 	}
 	record.Observation = record.Withdrawn()
-	if err != nil || record.Pod.UID == "" || pod.DeletionTimestamp != nil || net.ParseIP(pod.Status.PodIP) == nil || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+	if pod == nil || record.Pod.UID == "" || pod.DeletionTimestamp != nil || net.ParseIP(pod.Status.PodIP) == nil || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
 		return nil
 	}
 	if err := kit.VerifyNetworkPolicies(ctx, d.Client, record.Request.Runtime, pod.Namespace, pod.Labels); err != nil {
