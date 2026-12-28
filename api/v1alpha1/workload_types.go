@@ -3,6 +3,7 @@
 package v1alpha1
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -136,73 +137,47 @@ func WorkloadRevision(request WorkloadRequest) (string, error) {
 // Hash their defaulted form so the same intent keeps its revision after that
 // round trip. Schema tests exercise the actual API-server defaulting algorithm.
 func defaultEmbeddedWorkloadPod(pod *corev1.PodSpec) {
-	defaultEnv := func(env []corev1.EnvVar) {
-		for i := range env {
-			if ref := env[i].ValueFrom; ref != nil && ref.FileKeyRef != nil && ref.FileKeyRef.Optional == nil {
-				ref.FileKeyRef.Optional = new(false)
-			}
-		}
-	}
-	defaultPorts := func(ports []corev1.ContainerPort) {
-		for i := range ports {
-			if ports[i].Protocol == "" {
-				ports[i].Protocol = corev1.ProtocolTCP
-			}
-		}
-	}
-	defaultProbes := func(probes ...*corev1.Probe) {
-		for _, probe := range probes {
-			if probe != nil && probe.GRPC != nil && probe.GRPC.Service == nil {
-				probe.GRPC.Service = new(string)
-			}
-		}
-	}
 	for i := range pod.Containers {
-		defaultPorts(pod.Containers[i].Ports)
-		defaultEnv(pod.Containers[i].Env)
-		defaultProbes(pod.Containers[i].LivenessProbe, pod.Containers[i].ReadinessProbe, pod.Containers[i].StartupProbe)
+		defaultEmbeddedContainer((*corev1.EphemeralContainerCommon)(&pod.Containers[i]))
 	}
 	for i := range pod.InitContainers {
-		defaultPorts(pod.InitContainers[i].Ports)
-		defaultEnv(pod.InitContainers[i].Env)
-		defaultProbes(pod.InitContainers[i].LivenessProbe, pod.InitContainers[i].ReadinessProbe, pod.InitContainers[i].StartupProbe)
+		defaultEmbeddedContainer((*corev1.EphemeralContainerCommon)(&pod.InitContainers[i]))
 	}
 	for i := range pod.EphemeralContainers {
-		defaultPorts(pod.EphemeralContainers[i].Ports)
-		defaultEnv(pod.EphemeralContainers[i].Env)
-		defaultProbes(pod.EphemeralContainers[i].LivenessProbe, pod.EphemeralContainers[i].ReadinessProbe, pod.EphemeralContainers[i].StartupProbe)
+		defaultEmbeddedContainer(&pod.EphemeralContainers[i].EphemeralContainerCommon)
 	}
-	for i := range pod.Volumes {
-		volume := &pod.Volumes[i]
+	for _, volume := range pod.Volumes {
 		if disk := volume.AzureDisk; disk != nil {
-			if disk.FSType == nil {
-				disk.FSType = new("ext4")
-			}
-			if disk.ReadOnly == nil {
-				disk.ReadOnly = new(false)
-			}
+			disk.FSType = cmp.Or(disk.FSType, new("ext4"))
+			disk.ReadOnly = cmp.Or(disk.ReadOnly, new(false))
 		}
-		if disk := volume.ISCSI; disk != nil && disk.ISCSIInterface == "" {
-			disk.ISCSIInterface = "default"
+		if disk := volume.ISCSI; disk != nil {
+			disk.ISCSIInterface = cmp.Or(disk.ISCSIInterface, "default")
 		}
 		if disk := volume.RBD; disk != nil {
-			if disk.Keyring == "" {
-				disk.Keyring = "/etc/ceph/keyring"
-			}
-			if disk.RBDPool == "" {
-				disk.RBDPool = "rbd"
-			}
-			if disk.RadosUser == "" {
-				disk.RadosUser = "admin"
-			}
+			disk.Keyring = cmp.Or(disk.Keyring, "/etc/ceph/keyring")
+			disk.RBDPool = cmp.Or(disk.RBDPool, "rbd")
+			disk.RadosUser = cmp.Or(disk.RadosUser, "admin")
 		}
 		if disk := volume.ScaleIO; disk != nil {
-			if disk.FSType == "" {
-				disk.FSType = "xfs"
-			}
-			if disk.StorageMode == "" {
-				disk.StorageMode = "ThinProvisioned"
-			}
+			disk.FSType = cmp.Or(disk.FSType, "xfs")
+			disk.StorageMode = cmp.Or(disk.StorageMode, "ThinProvisioned")
+		}
+	}
+}
+
+func defaultEmbeddedContainer(container *corev1.EphemeralContainerCommon) {
+	for i := range container.Ports {
+		container.Ports[i].Protocol = cmp.Or(container.Ports[i].Protocol, corev1.ProtocolTCP)
+	}
+	for _, env := range container.Env {
+		if env.ValueFrom != nil && env.ValueFrom.FileKeyRef != nil {
+			env.ValueFrom.FileKeyRef.Optional = cmp.Or(env.ValueFrom.FileKeyRef.Optional, new(false))
+		}
+	}
+	for _, probe := range []*corev1.Probe{container.LivenessProbe, container.ReadinessProbe, container.StartupProbe} {
+		if probe != nil && probe.GRPC != nil {
+			probe.GRPC.Service = cmp.Or(probe.GRPC.Service, new(string))
 		}
 	}
 }
@@ -490,70 +465,69 @@ func ValidateStartup(request WorkloadRequest, observed AllocationObservation) er
 	if err := request.Validate(); err != nil {
 		return err
 	}
-	if observed.Sequence != request.Sequence || observed.Key != request.Key || observed.Identity.RequestRevision != request.Revision ||
-		observed.Identity.AllocationID == "" || observed.Identity.InstanceID == "" {
+	if observed.Sequence != request.Sequence || observed.Key != request.Key || observed.Identity.RequestRevision != request.Revision || !observed.Identity.Valid() {
 		return ErrStaleIdentity
 	}
-	if observed.State != AllocationReady || observed.Startup == nil {
+	evidence := observed.Startup
+	if observed.State != AllocationReady || evidence == nil {
 		return fmt.Errorf("startup evidence is not ready")
 	}
-	evidence := observed.Startup
 	if evidence.ContractVersion != LifecycleContractV1 || evidence.Identity != observed.Identity {
 		return ErrStaleIdentity
 	}
-	u, err := url.Parse(evidence.Endpoint)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	if err := evidence.validateListener(request.Runtime); err != nil {
+		return err
+	}
+	switch {
+	case request.Runtime != nil && evidence.Pod == nil && evidence.Process == nil:
+		return fmt.Errorf("runtime startup requires an exact Pod or native process identity")
+	case evidence.Pod != nil && !evidence.Pod.complete():
+		return fmt.Errorf("startup Pod reference requires namespace, name and UID")
+	case evidence.Process != nil && (evidence.Pod != nil || !evidence.Process.complete()):
+		return fmt.Errorf("native startup requires exact process, worker and sealed challenge identities")
+	}
+	volumes := map[string]bool{}
+	for _, volume := range evidence.PersistentVolumes {
+		exact := volume.VolumeName != "" && volume.Claim.complete() && volume.Volume.Name != "" && volume.Volume.UID != ""
+		if !exact || volumes[volume.VolumeName] || evidence.Pod == nil || volume.Claim.Namespace != evidence.Pod.Namespace {
+			return fmt.Errorf("persistent volume evidence requires unique mounts and exact claim/volume identities")
+		}
+		volumes[volume.VolumeName] = true
+	}
+	return nil
+}
+
+func (p PodReference) complete() bool {
+	return p.Namespace != "" && p.Name != "" && p.UID != ""
+}
+
+func (p NativeProcessEvidence) complete() bool {
+	return p.Namespace != "" && p.Name != "" && p.UID != "" && p.Version >= 1 && p.Worker.complete() && validDigest(p.ChallengeSHA256)
+}
+
+// validateListener checks that the endpoint reaches the admitted bootstrap
+// listener. A routed authority is not the process listener: its target reaches
+// the process's default port, which must then be the admitted one.
+func (e *StartupEvidence) validateListener(runtime *RuntimeWorkload) error {
+	u, err := url.Parse(e.Endpoint)
+	if err != nil || u.Scheme != "http" && u.Scheme != "https" || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return fmt.Errorf("startup endpoint must be an HTTP(S) URL without credentials, query or fragment")
 	}
-	port := 80
-	if u.Scheme == "https" {
-		port = 443
+	port, err := strconv.Atoi(cmp.Or(u.Port(), map[string]string{"http": "80", "https": "443"}[u.Scheme]))
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("startup endpoint port must be between 1 and 65535")
 	}
-	if explicit := u.Port(); explicit != "" {
-		number, err := strconv.Atoi(explicit)
-		if err != nil || number < 1 || number > 65535 {
-			return fmt.Errorf("startup endpoint port must be between 1 and 65535")
-		}
-		port = number
-	}
-	routed := evidence.Process != nil && evidence.Process.RouterTarget != ""
-	if routed {
-		// The router authority is not the process listener. Its target reaches
-		// the process's default port, which must be the admitted listener.
-		p := evidence.Process
+	if p := e.Process; p != nil && p.RouterTarget != "" {
 		if u.Scheme != "https" {
 			return fmt.Errorf("routed startup endpoint must use HTTPS")
 		}
 		if p.RouterTarget != p.Namespace+"/"+p.Name || strings.Count(p.RouterTarget, "/") != 1 {
 			return fmt.Errorf("native router target must equal the exact process namespace and name")
 		}
-		if request.Runtime != nil && request.Runtime.BootstrapPort != NativeRouterTargetPort {
-			return fmt.Errorf("routed native startup requires the admitted bootstrap port %d", NativeRouterTargetPort)
-		}
-	} else if request.Runtime != nil && int(request.Runtime.BootstrapPort) != port {
-		return fmt.Errorf("startup endpoint port differs from the admitted bootstrap port")
+		port = NativeRouterTargetPort
 	}
-	if request.Runtime != nil && evidence.Pod == nil && evidence.Process == nil {
-		return fmt.Errorf("runtime startup requires an exact Pod or native process identity")
-	}
-	if evidence.Pod != nil && (evidence.Pod.Namespace == "" || evidence.Pod.Name == "" || evidence.Pod.UID == "") {
-		return fmt.Errorf("startup Pod reference requires namespace, name and UID")
-	}
-	if evidence.Process != nil {
-		p := evidence.Process
-		if evidence.Pod != nil || p.Namespace == "" || p.Name == "" || p.UID == "" || p.Version < 1 ||
-			p.Worker.Namespace == "" || p.Worker.Name == "" || p.Worker.UID == "" || !validDigest(p.ChallengeSHA256) {
-			return fmt.Errorf("native startup requires exact process, worker and sealed challenge identities")
-		}
-	}
-	volumes := map[string]bool{}
-	for _, volume := range evidence.PersistentVolumes {
-		if volume.VolumeName == "" || volumes[volume.VolumeName] || evidence.Pod == nil ||
-			volume.Claim.Namespace != evidence.Pod.Namespace || volume.Claim.Name == "" || volume.Claim.UID == "" ||
-			volume.Volume.Name == "" || volume.Volume.UID == "" {
-			return fmt.Errorf("persistent volume evidence requires unique mounts and exact claim/volume identities")
-		}
-		volumes[volume.VolumeName] = true
+	if runtime != nil && int(runtime.BootstrapPort) != port {
+		return fmt.Errorf("startup listener port %d differs from the admitted bootstrap port", port)
 	}
 	return nil
 }

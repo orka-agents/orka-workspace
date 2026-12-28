@@ -289,7 +289,7 @@ func tagDigest(tag *pb.Tag) (string, error) {
 }
 
 func (d *Lifecycle) verifyCheckpoint(ctx context.Context, checkpoint *checkpointRecord) error {
-	if checkpoint == nil || checkpoint.Tag.UID == "" || checkpoint.Tag.Digest == "" || checkpoint.SourceUID == "" || checkpoint.SnapshotURI == "" {
+	if checkpoint == nil || !kit.Present(checkpoint.Tag.UID, checkpoint.Tag.Digest, checkpoint.SourceUID, checkpoint.SnapshotURI) {
 		return fmt.Errorf("native checkpoint record is incomplete")
 	}
 	tag, err := d.control.GetTag(ctx, &pb.GetTagRequest{Tag: &pb.ObjectRef{Atespace: checkpoint.Atespace, Name: checkpoint.Tag.Name}})
@@ -310,16 +310,12 @@ func (d *Lifecycle) verifyCheckpoint(ctx context.Context, checkpoint *checkpoint
 	if checkpoint.SandboxRuntime != nil && (runtime == nil || *runtime != *checkpoint.SandboxRuntime) {
 		return sdk.ErrStaleIdentity
 	}
-	source := &pb.ObjectRef{Atespace: checkpoint.Atespace, Name: checkpoint.SourceName}
-	if hash != checkpoint.Tag.Digest || !checkpoint.names(tag) || !proto.Equal(tag.GetSourceActor(), source) || tag.GetStatus().GetActorTemplateUid() != checkpoint.Template.UID || snapshotURI(snapshot) != checkpoint.SnapshotURI {
+	meta, source := tag.GetMetadata(), &pb.ObjectRef{Atespace: checkpoint.Atespace, Name: checkpoint.SourceName}
+	named := nativeReference{Name: meta.GetName(), UID: meta.GetUid(), Digest: hash, CreateIssued: checkpoint.Tag.CreateIssued}
+	if named != checkpoint.Tag || meta.GetAtespace() != checkpoint.Atespace || !proto.Equal(tag.GetSourceActor(), source) || tag.GetStatus().GetActorTemplateUid() != checkpoint.Template.UID || snapshotURI(snapshot) != checkpoint.SnapshotURI {
 		return sdk.ErrStaleIdentity
 	}
 	return d.verifyTemplate(ctx, checkpoint.Atespace, checkpoint.Template)
-}
-
-func (c *checkpointRecord) names(tag *pb.Tag) bool {
-	meta := tag.GetMetadata()
-	return meta.GetUid() == c.Tag.UID && meta.GetAtespace() == c.Atespace && meta.GetName() == c.Tag.Name
 }
 
 // SuspendInstance implements sdk.SuspensionController. The suspension starts

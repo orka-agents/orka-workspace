@@ -157,6 +157,23 @@ func (a *checkpointArtifact) release(owner string) {
 	a.Deleting = a.Deleting || !a.active()
 }
 
+func (r *catalogReference) complete() bool { return r != nil && kit.Present(r.Name, r.UID, r.Digest) }
+
+// labeled reports that an object carries every expected label. Operators may
+// add their own.
+func labeled(object client.Object, expected map[string]string) bool {
+	for key, value := range expected {
+		if object.GetLabels()[key] != value {
+			return false
+		}
+	}
+	return true
+}
+
+func catalogLabels(provider types.UID) map[string]string {
+	return map[string]string{catalogLabel: catalogVersion, providerLabel: string(provider)}
+}
+
 func artifactReference(cm *corev1.ConfigMap, artifact *checkpointArtifact) *catalogReference {
 	return &catalogReference{Name: cm.Name, UID: string(cm.UID), Digest: artifact.Digest}
 }
@@ -190,10 +207,10 @@ func decodeCatalog(cm *corev1.ConfigMap) (*checkpointArtifact, error) {
 	if err != nil {
 		return nil, err
 	}
-	identified := cm.UID != "" && client.ObjectKeyFromObject(cm) == catalogKey(cm.Namespace, checkpoint.Tag.UID) && cm.Labels[catalogLabel] == catalogVersion &&
-		artifact.Version == catalogVersion && artifact.ProviderBinding.UID != "" && cm.Labels[providerLabel] == string(artifact.ProviderBinding.UID)
-	complete := checkpoint.Atespace != "" && checkpoint.Tag.UID != "" && checkpoint.Template.UID != "" && checkpoint.SnapshotURI != "" && !checkpoint.CreatedAt.IsZero() &&
-		artifact.Placement.UID != "" && artifact.Owners != nil && artifact.Digest == hash && checkpoint.Template.Digest == templateHash
+	identified := cm.UID != "" && artifact.Version == catalogVersion && client.ObjectKeyFromObject(cm) == catalogKey(cm.Namespace, checkpoint.Tag.UID) &&
+		labeled(cm, catalogLabels(artifact.ProviderBinding.UID))
+	complete := kit.Present(checkpoint.Atespace, checkpoint.Tag.UID, checkpoint.Template.UID, checkpoint.SnapshotURI, string(artifact.Placement.UID), string(artifact.ProviderBinding.UID)) &&
+		!checkpoint.CreatedAt.IsZero() && artifact.Owners != nil && artifact.Digest == hash && checkpoint.Template.Digest == templateHash
 	if !identified || !complete || artifact.Collected && (!artifact.Deleting || artifact.active()) {
 		return nil, fmt.Errorf("checkpoint catalog identity or immutable provenance is invalid")
 	}
@@ -201,7 +218,7 @@ func decodeCatalog(cm *corev1.ConfigMap) (*checkpointArtifact, error) {
 }
 
 func (d *Lifecycle) readCatalogReference(ctx context.Context, namespace string, ref *catalogReference) (*corev1.ConfigMap, *checkpointArtifact, error) {
-	if ref == nil || ref.Name == "" || ref.UID == "" || ref.Digest == "" {
+	if !ref.complete() {
 		return nil, nil, fmt.Errorf("checkpoint catalog reference is incomplete")
 	}
 	cm, artifact, err := d.readCatalog(ctx, types.NamespacedName{Namespace: namespace, Name: ref.Name})
@@ -266,7 +283,7 @@ func (d *Lifecycle) registerCheckpoint(ctx context.Context, record *journalRecor
 		}
 		cm = &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
 			Namespace: key.Namespace, Name: key.Name, Finalizers: []string{catalogFinalizer},
-			Labels: map[string]string{catalogLabel: catalogVersion, providerLabel: string(binding.ProviderBinding.UID)},
+			Labels: catalogLabels(binding.ProviderBinding.UID),
 		}}
 		if err := encodeRecord(cm, catalogDataKey, artifact); err != nil {
 			return err

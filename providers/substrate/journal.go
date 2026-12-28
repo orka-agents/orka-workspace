@@ -212,10 +212,10 @@ func validateJournalRecord(record *journalRecord) error {
 // validateJournalStructure checks infrastructure intent and instance fences,
 // but not the admitted request.
 func validateJournalStructure(record *journalRecord) error {
-	if record.TemplateSpec == nil || record.Template.Name == "" || record.Actor.Name == "" || record.Atespace == "" || record.Placement.UID == "" || record.Anchor.Name == "" || record.EgressPolicy.Name != egressPolicyName {
+	if record.TemplateSpec == nil || !kit.Present(record.Template.Name, record.Actor.Name, record.Atespace, string(record.Placement.UID), record.Anchor.Name) || record.EgressPolicy.Name != egressPolicyName {
 		return fmt.Errorf("native journal has incomplete infrastructure intent")
 	}
-	if spare := record.SpareWorker; spare != nil && (spare.Name != record.RuntimePool.Name || spare.UID == "" || spare.ProfileUID == "" || spare.Birth == "" || record.RuntimePool.CreateIssued || record.RuntimePool.UID != "" && (record.RuntimePool.UID != spare.UID || spare.Released || !spare.ClaimIssued)) {
+	if !record.SpareWorker.valid(record.RuntimePool) {
 		return sdk.ErrStaleIdentity
 	}
 	identity := record.Observation.Identity

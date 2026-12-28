@@ -154,8 +154,7 @@ func (p *pass) steadyReady(ctx context.Context, record *journalRecord, request s
 // settled reports a completed boot with no import, runtime stamp, first-ready
 // stamp or suspended reservation left to write.
 func (r *journalRecord) settled() bool {
-	infrastructure := r.Template.UID != "" && r.Actor.UID != "" && r.Anchor.UID != "" && r.RuntimePool.UID != "" && !r.RuntimePoolDeleting &&
-		len(r.RuntimePoolSpec) != 0 && len(r.SourceSelector) != 0 && (r.SpareWorker == nil || !r.SpareWorker.Released)
+	infrastructure := kit.Present(r.Template.UID, r.Actor.UID, r.Anchor.UID, r.RuntimePool.UID) && !r.RuntimePoolDeleting && len(r.RuntimePoolSpec) != 0 && len(r.SourceSelector) != 0
 	booted := r.BootRequested && r.Worker != nil && r.ChallengeSHA256 != "" && r.Timing.ReadyAt != nil
 	restored := r.Request.RestoreFrom == nil || r.Request.Sequence != 1
 	if r.InheritedCheckpoint != nil {

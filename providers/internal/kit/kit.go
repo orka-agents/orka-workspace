@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"reflect"
+	"slices"
 
 	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
 	sdk "github.com/orka-agents/orka-workspace/sdk"
@@ -140,3 +141,6 @@ func Empty[T client.Object](object T) T {
 	empty, _ := reflect.New(reflect.TypeOf(object).Elem()).Interface().(T)
 	return empty
 }
+
+// Present reports that every recorded identity is set.
+func Present[T ~string](values ...T) bool { return !slices.Contains(values, "") }

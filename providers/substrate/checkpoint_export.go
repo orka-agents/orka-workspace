@@ -37,10 +37,10 @@ func exportRecord(cm *corev1.ConfigMap) (*checkpointExport, error) {
 	if index.Version == legacyCatalogVersion {
 		return nil, errLegacyNativeState
 	}
-	complete := index.Version == catalogVersion && index.Checkpoint.Name != "" && index.Checkpoint.UID != "" && index.SourceWorkspace.Name != "" && index.SourceWorkspace.UID != "" &&
-		index.ProviderUID != "" && index.Artifact.Name != "" && index.Artifact.UID != "" && index.Artifact.Digest != ""
-	if !complete || cm.UID == "" || cm.Namespace == "" || client.ObjectKeyFromObject(cm) != exportKey(cm.Namespace, index.Checkpoint.UID) ||
-		cm.Labels[exportLabel] != string(index.Checkpoint.UID) || cm.Labels[providerLabel] != string(index.ProviderUID) || !reflect.DeepEqual(cm.OwnerReferences, checkpointOwner(index.Checkpoint)) {
+	expected := map[string]string{exportLabel: string(index.Checkpoint.UID), providerLabel: string(index.ProviderUID)}
+	if index.Version != catalogVersion || !kit.Present(cm.UID, index.Checkpoint.UID, index.SourceWorkspace.UID, index.ProviderUID) ||
+		!kit.Present(cm.Namespace, index.Checkpoint.Name, index.SourceWorkspace.Name) || !index.Artifact.complete() ||
+		client.ObjectKeyFromObject(cm) != exportKey(cm.Namespace, index.Checkpoint.UID) || !labeled(cm, expected) || !reflect.DeepEqual(cm.OwnerReferences, checkpointOwner(index.Checkpoint)) {
 		return nil, sdk.ErrStaleIdentity
 	}
 	if released := cm.Annotations[exportReleasedAnnotation]; released != "" && (released != exportReleaseProof(cm) || slices.Contains(cm.Finalizers, exportProtectionFinalizer)) {
@@ -48,10 +48,11 @@ func exportRecord(cm *corev1.ConfigMap) (*checkpointExport, error) {
 	}
 	seen := map[api.AllocationKey]bool{}
 	for _, transfer := range index.Transfers {
-		if !index.Retiring || transfer.Key.Validate() != nil || transfer.Key.Namespace != cm.Namespace || transfer.Key.ProviderUID != index.ProviderUID || transfer.Sequence != 1 || transfer.Revision == "" || seen[transfer.Key] {
+		key := transfer.Key
+		if !index.Retiring || seen[key] || key.Validate() != nil || key.Namespace != cm.Namespace || key.ProviderUID != index.ProviderUID || transfer.Sequence != 1 || transfer.Revision == "" {
 			return nil, fmt.Errorf("checkpoint export transfer fence is invalid")
 		}
-		seen[transfer.Key] = true
+		seen[key] = true
 	}
 	return index, nil
 }
@@ -153,19 +154,35 @@ func (d *Lifecycle) freezeExportTransfers(ctx context.Context, cm *corev1.Config
 	}
 	for i := range workspaces.Items {
 		workspace := &workspaces.Items[i]
-		request := workspace.Spec.Workload
-		if request == nil || request.RestoreFrom == nil || *request.RestoreFrom != index.restoreReference() || workspace.Spec.ProviderBinding.UID != artifact.ProviderBinding.UID || !importing(workspace) {
+		if !importing(workspace) || !index.selectedBy(workspace) || workspace.Spec.ProviderBinding.UID != artifact.ProviderBinding.UID {
 			continue
 		}
-		if request.Key != kit.KeyOf(workspace) || request.Runtime == nil || request.Runtime.ClassBinding != artifact.ClassBinding || request.Validate() != nil || request.Sequence != 1 {
+		request := workspace.Spec.Workload
+		if !index.imports(workspace, artifact) || request.Key != kit.KeyOf(workspace) || request.Sequence != 1 || request.Validate() != nil {
 			return sdk.ErrStaleIdentity
 		}
-		index.Transfers = append(index.Transfers, checkpointTransfer{Key: request.Key, Sequence: request.Sequence, Revision: request.Revision})
+		index.Transfers = append(index.Transfers, transferOf(*request))
 	}
 	slices.SortFunc(index.Transfers, func(a, b checkpointTransfer) int {
 		return strings.Compare(workspaceArtifactOwner(a.Key), workspaceArtifactOwner(b.Key))
 	})
 	return nil
+}
+
+func transferOf(request sdk.WorkloadRequest) checkpointTransfer {
+	return checkpointTransfer{Key: request.Key, Sequence: request.Sequence, Revision: request.Revision}
+}
+
+// imports reports a workspace whose request restores exactly this export
+// under the artifact's class and provider.
+func (index *checkpointExport) imports(workspace *api.ExecutionWorkspace, artifact *checkpointArtifact) bool {
+	request := workspace.Spec.Workload
+	return index.selectedBy(workspace) && request.Runtime != nil && request.Runtime.ClassBinding == artifact.ClassBinding && workspace.Spec.ProviderBinding == artifact.ProviderBinding
+}
+
+func (index *checkpointExport) selectedBy(workspace *api.ExecutionWorkspace) bool {
+	request := workspace.Spec.Workload
+	return request != nil && request.RestoreFrom != nil && *request.RestoreFrom == index.restoreReference()
 }
 
 func (index *checkpointExport) restoreReference() api.WorkloadCheckpointReference {
@@ -193,9 +210,7 @@ func (d *Lifecycle) awaitTransfers(ctx context.Context, namespace string, index 
 		if !found || workspace.UID != transfer.Key.WorkspaceUID || !importing(workspace) || artifact.Owners[workspaceArtifactOwner(transfer.Key)] {
 			continue
 		}
-		request := workspace.Spec.Workload
-		if request == nil || (checkpointTransfer{Key: request.Key, Sequence: request.Sequence, Revision: request.Revision}) != transfer || request.RestoreFrom == nil || *request.RestoreFrom != index.restoreReference() ||
-			request.Runtime == nil || request.Runtime.ClassBinding != artifact.ClassBinding || workspace.Spec.ProviderBinding != artifact.ProviderBinding {
+		if !index.imports(workspace, artifact) || transferOf(*workspace.Spec.Workload) != transfer {
 			return sdk.ErrStaleIdentity
 		}
 		return kit.ErrPending
@@ -221,7 +236,7 @@ func (d *Lifecycle) exportNeverAcquired(ctx context.Context, cm *corev1.ConfigMa
 }
 
 func (index *checkpointExport) allowsRetiringTransfer(request sdk.WorkloadRequest) bool {
-	return index.Retiring && slices.Contains(index.Transfers, checkpointTransfer{Key: request.Key, Sequence: request.Sequence, Revision: request.Revision})
+	return index.Retiring && slices.Contains(index.Transfers, transferOf(request))
 }
 
 // Catalog tombstones must outlive an unreleased export index even after its

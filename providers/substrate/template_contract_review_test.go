@@ -58,12 +58,12 @@ func TestNativeRejectsUnsupportedContainerRuntimeBeforeEffects(t *testing.T) {
 		apply    func(*corev1.Container)
 		expected string
 	}{
-		{"readiness HTTP probe", func(c *corev1.Container) { c.ReadinessProbe = httpProbe() }, "probes are unsupported"},
-		{"startup HTTP probe", func(c *corev1.Container) { c.StartupProbe = httpProbe() }, "probes are unsupported"},
-		{"liveness HTTP probe", func(c *corev1.Container) { c.LivenessProbe = httpProbe() }, "probes are unsupported"},
+		{"readiness HTTP probe", func(c *corev1.Container) { c.ReadinessProbe = httpProbe() }, "settings are unsupported: ReadinessProbe"},
+		{"startup HTTP probe", func(c *corev1.Container) { c.StartupProbe = httpProbe() }, "settings are unsupported: StartupProbe"},
+		{"liveness HTTP probe", func(c *corev1.Container) { c.LivenessProbe = httpProbe() }, "settings are unsupported: LivenessProbe"},
 		{"readiness exec probe", func(c *corev1.Container) {
 			c.ReadinessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{"/bin/true"}}}}
-		}, "probes are unsupported"},
+		}, "settings are unsupported: ReadinessProbe"},
 		{"lifecycle pre-stop", func(c *corev1.Container) {
 			c.Lifecycle = &corev1.Lifecycle{PreStop: &corev1.LifecycleHandler{Sleep: &corev1.SleepAction{Seconds: 5}}}
 		}, "container settings are unsupported"},
@@ -85,8 +85,8 @@ func TestNativeRejectsUnsupportedContainerRuntimeBeforeEffects(t *testing.T) {
 		}, "container settings are unsupported"},
 		{"termination message path", func(c *corev1.Container) { c.TerminationMessagePath = corev1.TerminationMessagePathDefault }, "container settings are unsupported"},
 		{"termination message policy", func(c *corev1.Container) { c.TerminationMessagePolicy = corev1.TerminationMessageReadFile }, "container settings are unsupported"},
-		{"always pull", func(c *corev1.Container) { c.ImagePullPolicy = corev1.PullAlways }, "image pull policy is unsupported"},
-		{"never pull", func(c *corev1.Container) { c.ImagePullPolicy = corev1.PullNever }, "image pull policy is unsupported"},
+		{"always pull", func(c *corev1.Container) { c.ImagePullPolicy = corev1.PullAlways }, "settings are unsupported: ImagePullPolicy"},
+		{"never pull", func(c *corev1.Container) { c.ImagePullPolicy = corev1.PullNever }, "settings are unsupported: ImagePullPolicy"},
 		{"other TCP port", func(c *corev1.Container) {
 			c.Ports = []corev1.ContainerPort{{ContainerPort: 8080, Protocol: corev1.ProtocolTCP}}
 		}, "ports must use TCP 80"},

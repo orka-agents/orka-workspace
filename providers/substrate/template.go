@@ -238,10 +238,9 @@ func compileContainer(record *journalRecord) (*pb.Container, error) {
 		return nil, fmt.Errorf("native runtime requires bootstrap port 80")
 	}
 	for _, validate := range []func() error{
-		func() error { return validateNativeScheduling(pod) },
-		func() error { return validateNativePodRuntime(pod) },
+		func() error { return validateNativePod(pod) },
 		func() error { return validateNativeVolumes(pod.Volumes, record.SuspendEnabled) },
-		func() error { return validateNativeContainerRuntime(container) },
+		func() error { return validateNativeContainer(container) },
 	} {
 		if err := validate(); err != nil {
 			return nil, err
@@ -410,22 +409,25 @@ func nativeBootstrapNonce(env []corev1.EnvVar) (string, error) {
 	return nonce, nil
 }
 
-func validateNativePodRuntime(pod corev1.PodSpec) error {
+// validateNativePod rejects every Pod setting a native Actor cannot represent,
+// including any a newer Kubernetes API adds, instead of silently dropping it.
+// Placement belongs to the operator WorkerPool, which has its own separately
+// pinned scheduling contract.
+func validateNativePod(pod corev1.PodSpec) error {
 	if pod.ActiveDeadlineSeconds != nil {
 		return fmt.Errorf("native runtime active deadline is unsupported")
 	}
-	if pod.TerminationGracePeriodSeconds != nil || pod.DNSPolicy != "" || pod.DNSConfig != nil ||
-		pod.ServiceAccountName != "" || pod.DeprecatedServiceAccount != "" ||
-		pod.HostNetwork || pod.HostPID || pod.HostIPC || pod.ShareProcessNamespace != nil && *pod.ShareProcessNamespace ||
-		pod.Hostname != "" || pod.Subdomain != "" || len(pod.HostAliases) != 0 || pod.HostnameOverride != nil ||
-		pod.SetHostnameAsFQDN != nil && *pod.SetHostnameAsFQDN || pod.HostUsers != nil && !*pod.HostUsers ||
-		len(pod.ReadinessGates) != 0 || pod.EnableServiceLinks != nil && *pod.EnableServiceLinks {
-		return fmt.Errorf("native runtime Pod settings are unsupported")
-	}
-	return nil
+	// Translated, or validated by the shared request contract.
+	pod.Containers, pod.Volumes, pod.SecurityContext, pod.RestartPolicy, pod.AutomountServiceAccountToken = nil, nil, nil, "", nil
+	// Explicit values a native Actor already provides.
+	pod.ShareProcessNamespace = unlessEqual(pod.ShareProcessNamespace, false)
+	pod.SetHostnameAsFQDN = unlessEqual(pod.SetHostnameAsFQDN, false)
+	pod.EnableServiceLinks = unlessEqual(pod.EnableServiceLinks, false)
+	pod.HostUsers = unlessEqual(pod.HostUsers, true)
+	return rejectSettings("Pod", pod)
 }
 
-func validateNativeContainerRuntime(container corev1.Container) error {
+func validateNativeContainer(container corev1.Container) error {
 	if len(container.Command) == 0 {
 		return fmt.Errorf("native supervisor requires an explicit command")
 	}
@@ -435,42 +437,40 @@ func validateNativeContainerRuntime(container corev1.Container) error {
 	if container.WorkingDir != "" && (!path.IsAbs(container.WorkingDir) || strings.ContainsRune(container.WorkingDir, 0)) {
 		return fmt.Errorf("native working directory must be an absolute path")
 	}
-	if container.StartupProbe != nil || container.ReadinessProbe != nil || container.LivenessProbe != nil {
-		return fmt.Errorf("native runtime Kubernetes probes are unsupported")
-	}
-	if container.Lifecycle != nil || container.Stdin || container.StdinOnce || container.TTY ||
-		len(container.ResizePolicy) != 0 || container.RestartPolicy != nil || len(container.RestartPolicyRules) != 0 ||
-		len(container.VolumeDevices) != 0 || container.TerminationMessagePath != "" || container.TerminationMessagePolicy != "" {
-		return fmt.Errorf("native runtime container settings are unsupported")
-	}
-	if container.ImagePullPolicy != "" && container.ImagePullPolicy != corev1.PullIfNotPresent {
-		return fmt.Errorf("native runtime image pull policy is unsupported")
-	}
 	for _, port := range container.Ports {
-		if port.ContainerPort != 80 || port.Protocol != "" && port.Protocol != corev1.ProtocolTCP {
-			return fmt.Errorf("native runtime container ports must use TCP 80")
+		if port.ContainerPort != 80 || port.Protocol != "" && port.Protocol != corev1.ProtocolTCP || port.HostPort != 0 || port.HostIP != "" {
+			return fmt.Errorf("native runtime container ports must use TCP 80; host ports are unsupported")
 		}
 	}
-	return nil
+	if len(container.Resources.Claims) != 0 {
+		return fmt.Errorf("native runtime resource claims are unsupported")
+	}
+	if container.ImagePullPolicy == corev1.PullIfNotPresent {
+		container.ImagePullPolicy = ""
+	}
+	// Translated by compileContainer.
+	container.Name, container.Image, container.WorkingDir, container.Command, container.Args = "", "", "", nil, nil
+	container.Ports, container.Env, container.VolumeMounts, container.SecurityContext = nil, nil, nil, nil
+	container.Resources = corev1.ResourceRequirements{}
+	return rejectSettings("container", container)
 }
 
-// Runtime Pod placement cannot be translated to the native Actor scheduler.
-// Its exact operator WorkerPool has a separately pinned scheduling contract.
-func validateNativeScheduling(pod corev1.PodSpec) error {
-	if len(pod.NodeSelector) != 0 || pod.NodeName != "" || pod.Affinity != nil || len(pod.Tolerations) != 0 || pod.SchedulerName != "" ||
-		pod.PriorityClassName != "" || pod.Priority != nil || pod.PreemptionPolicy != nil || pod.RuntimeClassName != nil ||
-		len(pod.Overhead) != 0 || len(pod.TopologySpreadConstraints) != 0 || len(pod.SchedulingGates) != 0 || pod.SchedulingGroup != nil ||
-		len(pod.ResourceClaims) != 0 || pod.Resources != nil || pod.OS != nil || len(pod.EvictionResponders) != 0 {
-		return fmt.Errorf("native runtime Pod scheduling constraints are unsupported")
+// unlessEqual drops an explicit value that matches the native behavior.
+func unlessEqual(field *bool, native bool) *bool {
+	if field != nil && *field == native {
+		return nil
 	}
-	for _, container := range pod.Containers {
-		if len(container.Resources.Claims) != 0 {
-			return fmt.Errorf("native runtime resource claims are unsupported")
-		}
-		for _, port := range container.Ports {
-			if port.HostPort != 0 || port.HostIP != "" {
-				return fmt.Errorf("native runtime host port placement is unsupported")
-			}
+	return field
+}
+
+// rejectSettings names the first field that is still set.
+func rejectSettings(kind string, settings any) error {
+	value := reflect.ValueOf(settings)
+	for i := range value.NumField() {
+		field := value.Field(i)
+		container := field.Kind() == reflect.Slice || field.Kind() == reflect.Map
+		if !field.IsZero() && (!container || field.Len() != 0) {
+			return fmt.Errorf("native runtime %s settings are unsupported: %s", kind, value.Type().Field(i).Name)
 		}
 	}
 	return nil

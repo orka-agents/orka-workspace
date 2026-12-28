@@ -1,6 +1,7 @@
 package workspaceprovider
 
 import (
+	"cmp"
 	"fmt"
 	"strconv"
 	"strings"
@@ -35,37 +36,30 @@ type ConnectionData struct {
 // Callers may set Timeout or HTTPClient on the returned value before constructing
 // the client.
 func (d ConnectionData) ClientConfig() workspaceagent.ClientConfig {
-	return workspaceagent.ClientConfig{
-		Endpoint:      strings.TrimSpace(d.Endpoint),
-		CAData:        append([]byte(nil), d.CAData...),
-		AllowInsecure: d.AllowInsecure,
-		HostHeader:    strings.TrimSpace(d.HostHeader),
-		ControlAuth:   strings.TrimSpace(d.ControlAuth),
-	}
+	d = d.normalized()
+	return workspaceagent.ClientConfig{Endpoint: d.Endpoint, CAData: d.CAData, AllowInsecure: d.AllowInsecure, HostHeader: d.HostHeader, ControlAuth: d.ControlAuth}
 }
 
 // EncodeConnectionData serializes the versioned Secret data map after applying
 // the same endpoint and TLS validation used by the public client.
 func EncodeConnectionData(data ConnectionData) (map[string][]byte, error) {
-	if strings.TrimSpace(data.ControlAuth) == "" {
-		return nil, fmt.Errorf("workspace connection control auth is required")
-	}
-	if _, err := workspaceagent.NewClient(data.ClientConfig()); err != nil {
-		return nil, fmt.Errorf("validate workspace connection data: %w", err)
+	data = data.normalized()
+	if err := data.validate(); err != nil {
+		return nil, err
 	}
 	values := map[string][]byte{
 		ConnectionDataVersionKey:     []byte(ConnectionDataVersion),
-		ConnectionDataEndpointKey:    []byte(strings.TrimSpace(data.Endpoint)),
-		ConnectionDataControlAuthKey: []byte(strings.TrimSpace(data.ControlAuth)),
+		ConnectionDataEndpointKey:    []byte(data.Endpoint),
+		ConnectionDataControlAuthKey: []byte(data.ControlAuth),
 	}
 	if len(data.CAData) > 0 {
-		values[ConnectionDataCAKey] = append([]byte(nil), data.CAData...)
+		values[ConnectionDataCAKey] = data.CAData
 	}
-	if host := strings.TrimSpace(data.HostHeader); host != "" {
-		values[ConnectionDataHostHeaderKey] = []byte(host)
+	if data.HostHeader != "" {
+		values[ConnectionDataHostHeaderKey] = []byte(data.HostHeader)
 	}
 	if data.AllowInsecure {
-		values[ConnectionDataAllowInsecureKey] = []byte(strconv.FormatBool(true))
+		values[ConnectionDataAllowInsecureKey] = []byte("true")
 	}
 	return values, nil
 }
@@ -75,26 +69,36 @@ func ParseConnectionData(values map[string][]byte) (ConnectionData, error) {
 	if strings.TrimSpace(string(values[ConnectionDataVersionKey])) != ConnectionDataVersion {
 		return ConnectionData{}, fmt.Errorf("workspace connection protocol version is incompatible")
 	}
-	allowInsecure := false
-	if raw := strings.TrimSpace(string(values[ConnectionDataAllowInsecureKey])); raw != "" {
-		parsed, err := strconv.ParseBool(raw)
-		if err != nil {
-			return ConnectionData{}, fmt.Errorf("workspace connection allowInsecure is invalid")
-		}
-		allowInsecure = parsed
+	insecure, err := strconv.ParseBool(cmp.Or(strings.TrimSpace(string(values[ConnectionDataAllowInsecureKey])), "false"))
+	if err != nil {
+		return ConnectionData{}, fmt.Errorf("workspace connection allowInsecure is invalid")
 	}
 	data := ConnectionData{
-		Endpoint:      strings.TrimSpace(string(values[ConnectionDataEndpointKey])),
-		CAData:        append([]byte(nil), values[ConnectionDataCAKey]...),
-		HostHeader:    strings.TrimSpace(string(values[ConnectionDataHostHeaderKey])),
-		ControlAuth:   strings.TrimSpace(string(values[ConnectionDataControlAuthKey])),
-		AllowInsecure: allowInsecure,
-	}
-	if strings.TrimSpace(data.ControlAuth) == "" {
-		return ConnectionData{}, fmt.Errorf("workspace connection control auth is required")
-	}
-	if _, err := workspaceagent.NewClient(data.ClientConfig()); err != nil {
-		return ConnectionData{}, fmt.Errorf("validate workspace connection data: %w", err)
+		Endpoint:      string(values[ConnectionDataEndpointKey]),
+		CAData:        values[ConnectionDataCAKey],
+		HostHeader:    string(values[ConnectionDataHostHeaderKey]),
+		ControlAuth:   string(values[ConnectionDataControlAuthKey]),
+		AllowInsecure: insecure,
+	}.normalized()
+	if err := data.validate(); err != nil {
+		return ConnectionData{}, err
 	}
 	return data, nil
+}
+
+// normalized returns an independent copy without surrounding whitespace.
+func (d ConnectionData) normalized() ConnectionData {
+	d.Endpoint, d.HostHeader, d.ControlAuth = strings.TrimSpace(d.Endpoint), strings.TrimSpace(d.HostHeader), strings.TrimSpace(d.ControlAuth)
+	d.CAData = append([]byte(nil), d.CAData...)
+	return d
+}
+
+func (d ConnectionData) validate() error {
+	if d.ControlAuth == "" {
+		return fmt.Errorf("workspace connection control auth is required")
+	}
+	if _, err := workspaceagent.NewClient(d.ClientConfig()); err != nil {
+		return fmt.Errorf("validate workspace connection data: %w", err)
+	}
+	return nil
 }

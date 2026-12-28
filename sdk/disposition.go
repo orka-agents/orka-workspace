@@ -17,59 +17,34 @@ func ValidateDeletedDisposition(
 	if disposition == nil {
 		return fmt.Errorf("cleanup disposition is missing")
 	}
-	if err := requireTerminalDisposition(
-		"compute",
-		disposition.Compute,
-		workspacev1alpha1.DispositionDeleted,
-		workspacev1alpha1.DispositionNotApplicable,
-	); err != nil {
-		return err
-	}
-	if err := requireTerminalDisposition(
-		"accessCredentials",
-		disposition.AccessCredentials,
-		workspacev1alpha1.DispositionRevoked,
-		workspacev1alpha1.DispositionDeleted,
-		workspacev1alpha1.DispositionNotApplicable,
-	); err != nil {
-		return err
-	}
-	if err := requireTerminalDisposition(
-		"ephemeralSecrets",
-		disposition.EphemeralSecrets,
-		workspacev1alpha1.DispositionDeleted,
-		workspacev1alpha1.DispositionNotApplicable,
-	); err != nil {
-		return err
-	}
-	if err := requireTerminalDisposition(
-		"workspaceData",
-		disposition.WorkspaceData,
-		workspacev1alpha1.DispositionDeleted,
-		workspacev1alpha1.DispositionRetained,
-		workspacev1alpha1.DispositionNotApplicable,
-	); err != nil {
-		return err
-	}
-	if err := requirePolicyDisposition(
-		"persistentVolumes",
-		disposition.PersistentVolumes,
-		policy.PersistentVolumes,
-	); err != nil {
-		return err
-	}
-	if err := requirePolicyDisposition(
-		"checkpoints",
-		disposition.Checkpoints,
-		policy.Checkpoints,
-	); err != nil {
-		return err
-	}
-	return requirePolicyDisposition(
-		"providerResources",
-		disposition.ProviderResources,
-		policy.ProviderResources,
+	const (
+		deleted  = workspacev1alpha1.DispositionDeleted
+		retained = workspacev1alpha1.DispositionRetained
+		revoked  = workspacev1alpha1.DispositionRevoked
 	)
+	type states = []workspacev1alpha1.ExecutionWorkspaceDispositionState
+	outcomes := map[workspacev1alpha1.WorkspaceDeletionAction]states{
+		workspacev1alpha1.WorkspaceDeletionActionDelete: {deleted},
+		workspacev1alpha1.WorkspaceDeletionActionRetain: {retained},
+	}
+	for _, category := range []struct {
+		name    string
+		state   workspacev1alpha1.ExecutionWorkspaceDispositionState
+		allowed states
+	}{
+		{"compute", disposition.Compute, states{deleted}},
+		{"accessCredentials", disposition.AccessCredentials, states{revoked, deleted}},
+		{"ephemeralSecrets", disposition.EphemeralSecrets, states{deleted}},
+		{"workspaceData", disposition.WorkspaceData, states{deleted, retained}},
+		{"persistentVolumes", disposition.PersistentVolumes, outcomes[policy.PersistentVolumes]},
+		{"checkpoints", disposition.Checkpoints, outcomes[policy.Checkpoints]},
+		{"providerResources", disposition.ProviderResources, outcomes[policy.ProviderResources]},
+	} {
+		if category.state != workspacev1alpha1.DispositionNotApplicable && !slices.Contains(category.allowed, category.state) {
+			return fmt.Errorf("%s disposition %q is not terminal or does not satisfy its deletion policy", category.name, category.state)
+		}
+	}
+	return nil
 }
 
 // ValidateInteractiveDeletedDisposition applies the generic terminal cleanup
@@ -83,51 +58,8 @@ func ValidateInteractiveDeletedDisposition(
 	if err := ValidateDeletedDisposition(disposition, policy); err != nil {
 		return err
 	}
-	if disposition.AccessCredentials != workspacev1alpha1.DispositionRevoked &&
-		disposition.AccessCredentials != workspacev1alpha1.DispositionDeleted {
-		return fmt.Errorf(
-			"accessCredentials disposition %q does not confirm interactive credential cleanup",
-			disposition.AccessCredentials,
-		)
-	}
-	return nil
-}
-
-func requireTerminalDisposition(
-	category string,
-	state workspacev1alpha1.ExecutionWorkspaceDispositionState,
-	allowed ...workspacev1alpha1.ExecutionWorkspaceDispositionState,
-) error {
-	if slices.Contains(allowed, state) {
-		return nil
-	}
-	return fmt.Errorf("%s disposition %q is not terminal", category, state)
-}
-
-func requirePolicyDisposition(
-	category string,
-	state workspacev1alpha1.ExecutionWorkspaceDispositionState,
-	action workspacev1alpha1.WorkspaceDeletionAction,
-) error {
-	if state == workspacev1alpha1.DispositionNotApplicable {
-		return nil
-	}
-	var expected workspacev1alpha1.ExecutionWorkspaceDispositionState
-	switch action {
-	case workspacev1alpha1.WorkspaceDeletionActionDelete:
-		expected = workspacev1alpha1.DispositionDeleted
-	case workspacev1alpha1.WorkspaceDeletionActionRetain:
-		expected = workspacev1alpha1.DispositionRetained
-	default:
-		return fmt.Errorf("%s deletion action %q is unsupported", category, action)
-	}
-	if state != expected {
-		return fmt.Errorf(
-			"%s disposition %q does not satisfy %q policy",
-			category,
-			state,
-			action,
-		)
+	if disposition.AccessCredentials == workspacev1alpha1.DispositionNotApplicable {
+		return fmt.Errorf("accessCredentials disposition does not confirm interactive credential cleanup")
 	}
 	return nil
 }

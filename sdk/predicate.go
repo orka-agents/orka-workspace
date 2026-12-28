@@ -2,7 +2,7 @@ package workspaceprovider
 
 import (
 	workspacev1alpha1 "github.com/orka-agents/orka-workspace/api/v1alpha1"
-	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 )
 
@@ -10,21 +10,10 @@ import (
 // owned by one adapter. Out-of-tree controllers should combine this with generation
 // predicates appropriate for their reconciliation model.
 func ControllerNamePredicate(controllerName string) predicate.Predicate {
-	matches := func(obj any) bool {
-		provider, ok := obj.(*workspacev1alpha1.ExecutionWorkspaceProvider)
-		return ok && provider.Spec.ControllerName == controllerName
-	}
-
-	return predicate.Funcs{
-		CreateFunc: func(e event.CreateEvent) bool { return matches(e.Object) },
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			return matches(e.ObjectNew)
-		},
-		DeleteFunc: func(e event.DeleteEvent) bool { return matches(e.Object) },
-		GenericFunc: func(e event.GenericEvent) bool {
-			return matches(e.Object)
-		},
-	}
+	return predicate.NewPredicateFuncs(func(object client.Object) bool {
+		provider, ok := object.(*workspacev1alpha1.ExecutionWorkspaceProvider)
+		return ok && ProviderOwnedBy(provider, controllerName)
+	})
 }
 
 // ProviderOwnedBy reports whether a provider belongs to controllerName.

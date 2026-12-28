@@ -73,6 +73,16 @@ type spareClaim struct {
 	Released bool `json:"released,omitempty"`
 }
 
+// valid checks a journaled claim against the pool it names. The pool binds
+// only to an issued, unreleased claim.
+func (c *spareClaim) valid(pool nativeReference) bool {
+	if c == nil {
+		return true
+	}
+	bound := pool.UID == c.UID && c.ClaimIssued && !c.Released
+	return c.Name == pool.Name && !pool.CreateIssued && kit.Present(c.UID, c.ProfileUID, c.Birth) && (pool.UID == "" || bound)
+}
+
 // spareWorkerCount parses the annotation strictly: absent is 0, and anything
 // other than one decimal digit from 0 to 8 is invalid (and treated as 0).
 func spareWorkerCount(annotations map[string]string) (int, error) {
