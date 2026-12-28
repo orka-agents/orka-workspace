@@ -111,10 +111,10 @@ func (d *Lifecycle) verifySuspendedOccupancy(ctx context.Context, record *journa
 		case existing.Request.Runtime.ClassBinding.UID != record.Request.Runtime.ClassBinding.UID || existing.Observation.State == sdk.AllocationDeleted:
 		case ledger == nil && suspended:
 			return errors.New("suspended occupancy journal is missing while retained lifecycle evidence remains")
-		case ledger == nil || historical || !suspended && !existing.SuspendedReservation:
+		case historical || !suspended && !existing.SuspendedReservation:
 			// A workspace's current journal owns its occupancy while suspended
 			// and until a resumed successor first reaches Ready.
-		case ledger.Data[occupantKey(existing.Request.Key)] != object.Name:
+		case ledger == nil || ledger.Data[occupantKey(existing.Request.Key)] != object.Name:
 			return fmt.Errorf("suspended occupancy ledger is missing retained workspace %q", existing.Request.Key.Name)
 		}
 	}

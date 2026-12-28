@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/orka-agents/orka-workspace/providers/internal/kit"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	pb "github.com/orka-agents/orka-workspace/providers/substrate/nativepb"
 	sdk "github.com/orka-agents/orka-workspace/sdk"
@@ -147,6 +148,12 @@ func TestResumedWorkspaceHistoryDoesNotHoldSuspendedCapacity(t *testing.T) {
 }
 
 func TestResetRetentionLedgerKeepsUnfinishedResumeReservation(t *testing.T) {
+	for _, reset := range []string{"edited", "missing"} {
+		t.Run(reset, func(t *testing.T) { testResetLedgerKeepsReservation(t, reset == "missing") })
+	}
+}
+
+func testResetLedgerKeepsReservation(t *testing.T, missing bool) {
 	c, native, request := fixture(t, true)
 	request = cappedRequest(t, c, request, 1)
 	first := ready(t, c, native, request)
@@ -180,9 +187,17 @@ func TestResetRetentionLedgerKeepsUnfinishedResumeReservation(t *testing.T) {
 	if err := c.Get(t.Context(), retentionKey(record), ledger); err != nil {
 		t.Fatal(err)
 	}
-	ledger.Data = map[string]string{"limit": ledger.Data["limit"]}
-	if err := c.Update(t.Context(), ledger); err != nil {
-		t.Fatal(err)
+	if missing {
+		// Without the archived suspension, only the live reservation is evidence.
+		if err := c.Delete(t.Context(), ledger); err != nil {
+			t.Fatal(err)
+		}
+		deleteHistories(t, c)
+	} else {
+		ledger.Data = map[string]string{"limit": ledger.Data["limit"]}
+		if err := c.Update(t.Context(), ledger); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, err := driver(c, native).SuspendInstance(t.Context(), second.Key, secondReady.Identity, nil); err == nil || !strings.Contains(err.Error(), "missing retained workspace") {
 		t.Fatalf("reset ledger ignored an unfinished resume reservation: %v", err)
@@ -200,5 +215,25 @@ func TestResetRetentionLedgerKeepsUnfinishedResumeReservation(t *testing.T) {
 	}
 	if out := retired(t, c, native, second, secondReady.Identity, true); out.RetainedData == nil {
 		t.Fatal("released reservation still blocked suspension")
+	}
+}
+
+func deleteHistories(t *testing.T, c client.Client) {
+	t.Helper()
+	objects := &corev1.ConfigMapList{}
+	if err := c.List(t.Context(), objects); err != nil {
+		t.Fatal(err)
+	}
+	for _, object := range objects.Items {
+		if !strings.HasPrefix(object.Name, "substrate-history-") {
+			continue
+		}
+		object.Finalizers = nil
+		if err := c.Update(t.Context(), &object); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Delete(t.Context(), &object); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

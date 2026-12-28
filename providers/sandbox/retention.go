@@ -136,7 +136,7 @@ func (d *Lifecycle) verifyRetentionScope(ctx context.Context, record *journalRec
 			return fmt.Errorf("cannot account for Sandbox journal %s: %w", object.Name, err)
 		}
 		reservation, state := existing.RetentionReservation, existing.Observation.State
-		if existing.Request.Runtime.ClassBinding.UID != record.Request.Runtime.ClassBinding.UID || state == sdk.AllocationDeleted || state == sdk.AllocationReady ||
+		if existing.Request.Runtime == nil || existing.Request.Runtime.ClassBinding.UID != record.Request.Runtime.ClassBinding.UID || state == sdk.AllocationDeleted || state == sdk.AllocationReady ||
 			existing.Operation != kit.OperationSuspend && reservation == nil {
 			continue
 		}
