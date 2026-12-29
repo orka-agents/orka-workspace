@@ -3,6 +3,7 @@ package substrate
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/orka-agents/orka-workspace/providers/internal/kit"
 	pb "github.com/orka-agents/orka-workspace/providers/substrate/nativepb"
 	sdk "github.com/orka-agents/orka-workspace/sdk"
+	"google.golang.org/grpc"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -175,6 +177,66 @@ func TestCheckpointExportSurvivesSourceDeletionAndTransfersBeforeColdBoot(t *tes
 	allocationDeleted(t, c, native, request, first.Identity)
 	if len(native.tags) != 0 || len(native.templates) != 1 {
 		t.Fatal("last reference did not collect native Tag and exact restore templates")
+	}
+}
+
+// racingCollector lets another collector run between this one's reads of the
+// Tag and its deletion of it.
+type racingCollector struct {
+	*nativeFixture
+	race func()
+}
+
+func (r racingCollector) GetActorTemplate(ctx context.Context, req *pb.GetActorTemplateRequest, opts ...grpc.CallOption) (*pb.ActorTemplate, error) {
+	template, err := r.nativeFixture.GetActorTemplate(ctx, req, opts...)
+	r.race()
+	return template, err
+}
+
+func TestCheckpointConcurrentCollectionLeavesNoRestoreTemplate(t *testing.T) {
+	c, native, source, stopped := suspendedSource(t)
+	cp := exportReady(t, c, native, newCheckpoint(t, c, source, false))
+	allocationDeleted(t, c, native, source, stopped.Identity)
+	request := restoreRequest(t, c, source, cp)
+	first := ready(t, c, native, request)
+	_, record, err := driver(c, native).Read(t.Context(), request.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog := types.NamespacedName{Namespace: request.Key.Namespace, Name: catalogRequest + record.InheritedCatalog.Name}
+	checkpointDeleted(t, c, native, cp)
+	retired(t, c, native, request, first.Identity, false)
+
+	// The catalog controller deletes the Tag while the workspace, which held
+	// the last reference, is still verifying it.
+	raced := false
+	racing := racingCollector{nativeFixture: native, race: func() {
+		if len(native.tags) == 0 {
+			return
+		}
+		_, err := checkpointController(c, native).Reconcile(t.Context(), ctrl.Request{NamespacedName: catalog})
+		if err != nil && !errors.Is(err, kit.ErrPending) {
+			t.Error(err)
+		}
+		raced = raced || len(native.tags) == 0
+	}}
+	policy := api.ExecutionWorkspaceDeletionPolicy{ProviderResources: api.WorkspaceDeletionActionDelete, PersistentVolumes: api.WorkspaceDeletionActionDelete, Checkpoints: api.WorkspaceDeletionActionDelete}
+	for range 30 {
+		d := New(c, racing, Config{RouterEndpoint: fixtureRouter})
+		d.challengeClient = native
+		out, err := d.DeleteAllocation(t.Context(), request.Key, first.Identity, policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.State == sdk.AllocationDeleted {
+			break
+		}
+	}
+	if !raced {
+		t.Fatal("the catalog controller never collected the Tag first")
+	}
+	if len(native.tags) != 0 || len(native.templates) != 1 {
+		t.Fatalf("concurrent collection leaked native objects: %d tags, %d templates", len(native.tags), len(native.templates))
 	}
 }
 

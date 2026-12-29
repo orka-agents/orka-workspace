@@ -1,6 +1,7 @@
 package substrate
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -452,7 +453,9 @@ func (d *Lifecycle) collectNative(ctx context.Context, cm *corev1.ConfigMap, che
 		if err := d.verifyCheckpoint(ctx, checkpoint); err != nil {
 			return err
 		}
-		return d.retireTag(ctx, checkpoint.Atespace, checkpoint.Tag)
+		// Another collector may delete the Tag first: the template still
+		// needs its own pass.
+		return cmp.Or(d.retireTag(ctx, checkpoint.Atespace, checkpoint.Tag), kit.ErrPending)
 	}
 	referenced, err := d.catalogReferenced(ctx, cm.Namespace, checkpoint.Atespace, checkpoint.Template.UID, templateReference, cm.Name)
 	if err != nil || referenced {

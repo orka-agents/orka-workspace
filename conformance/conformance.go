@@ -184,11 +184,19 @@ func Check(ctx context.Context, factory func() workspaceprovider.Lifecycle, requ
 			return err
 		}
 	}
+	// Discard a successful stop and delete response too: even an operation that
+	// finished on its first call must be repeatable.
+	if _, err := factory().StopInstance(s, request.Key, identity); err != nil {
+		return fmt.Errorf("stop: %w", err)
+	}
 	if err := s.stop(request, identity); err != nil {
 		return err
 	}
 	if err := s.noResurrection(request, identity, workspaceprovider.AllocationStopped); err != nil {
 		return err
+	}
+	if _, err := factory().DeleteAllocation(s, request.Key, identity, deleteAll); err != nil {
+		return fmt.Errorf("delete: %w", err)
 	}
 	if err := s.delete(request, identity); err != nil {
 		return err
