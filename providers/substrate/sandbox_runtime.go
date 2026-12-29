@@ -1,12 +1,12 @@
 package substrate
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"strings"
 
 	pb "github.com/orka-agents/orka-workspace/providers/substrate/nativepb"
-	"google.golang.org/protobuf/proto"
 	corev1 "k8s.io/api/core/v1"
 )
 
@@ -24,11 +24,11 @@ func stampSandboxRuntime(class string, version *pb.VersionedSandboxCompat) (*san
 	if class == "" || version == nil || version.GetSchemaVersion() == "" {
 		return nil, nil
 	}
-	data, err := (proto.MarshalOptions{Deterministic: true}).Marshal(version)
+	hash, err := protoDigest(version)
 	if err != nil {
 		return nil, err
 	}
-	return &sandboxRuntimeStamp{Class: class, SchemaVersion: version.GetSchemaVersion(), Digest: digest(data)}, nil
+	return &sandboxRuntimeStamp{Class: class, SchemaVersion: version.GetSchemaVersion(), Digest: hash}, nil
 }
 
 // checkpointSandboxRuntime stamps a data snapshot. An unstamped snapshot is
@@ -60,24 +60,24 @@ func (s *sandboxRuntimeStamp) String() string {
 // filesystem checkpoint.
 const nativeRestoreRuntimeMismatchPrefix = "the native data restore crashed under a different sandbox runtime"
 
-// recordRestoreRuntime saves the runtime stamped on the Actor's worker
-// assignment the first time this restore is observed with one. It reports
-// whether it saved the record.
-func (d *Lifecycle) recordRestoreRuntime(ctx context.Context, cm *corev1.ConfigMap, record *journalRecord, actor *pb.Actor) (bool, error) {
-	if record.InheritedCheckpoint == nil || record.RestoreRuntime != nil {
-		return false, nil
-	}
+// assignedRuntime is the runtime stamped on the Actor's current assignment,
+// nil when it is absent or unreadable: neither is evidence.
+func assignedRuntime(actor *pb.Actor) *sandboxRuntimeStamp {
 	assigned := actor.GetStatus().GetWorkerAssignment().GetSandboxRuntime()
-	if assigned == nil {
-		return false, nil
+	stamp, _ := stampSandboxRuntime(assigned.GetSandboxClass(), assigned.GetVersion())
+	return stamp
+}
+
+// recordRestoreRuntime saves the runtime stamped on the Actor's worker
+// assignment the first time this restore is observed with one.
+func (d *Lifecycle) recordRestoreRuntime(ctx context.Context, cm *corev1.ConfigMap, record *journalRecord, actor *pb.Actor) error {
+	if record.InheritedCheckpoint == nil || record.RestoreRuntime != nil {
+		return nil
 	}
-	stamp, err := stampSandboxRuntime(assigned.GetSandboxClass(), assigned.GetVersion())
-	if err != nil || stamp == nil {
-		// An unreadable stamp is no evidence; the runtime stays unknown.
-		return false, nil
+	if record.RestoreRuntime = assignedRuntime(actor); record.RestoreRuntime == nil {
+		return nil
 	}
-	record.RestoreRuntime = stamp
-	return true, d.save(ctx, cm, record)
+	return d.Save(ctx, cm, record)
 }
 
 // fencedWorkerRuntime reads the default runtime that the fenced Worker runs
@@ -91,17 +91,14 @@ func (d *Lifecycle) fencedWorkerRuntime(ctx context.Context, record *journalReco
 		return nil
 	}
 	worker, err := d.privatePoolWorker(ctx, record)
-	if err != nil || worker == nil || worker.GetMetadata().GetName() != record.Worker.Name || worker.GetMetadata().GetUid() != record.Worker.UID ||
+	if err != nil || worker.GetMetadata().GetName() != record.Worker.Name || worker.GetMetadata().GetUid() != record.Worker.UID ||
 		worker.GetStatus().GetRegisteredEpoch() != record.Worker.Epoch || worker.GetStatus().GetState() != pb.WorkerState_WORKER_STATE_ACTIVE {
 		return nil
 	}
 	class := record.InheritedCheckpoint.SandboxRuntime.Class
 	for _, entry := range worker.GetStatus().GetSandboxClasses() {
 		if entry.GetSandboxClass() == class {
-			stamp, err := stampSandboxRuntime(class, entry.GetDefaultRuntime().GetVersion())
-			if err != nil {
-				return nil
-			}
+			stamp, _ := stampSandboxRuntime(class, entry.GetDefaultRuntime().GetVersion())
 			return stamp
 		}
 	}
@@ -120,16 +117,10 @@ func (d *Lifecycle) restoreRuntimeMismatch(ctx context.Context, record *journalR
 	if record.InheritedCheckpoint == nil || record.InheritedCheckpoint.SandboxRuntime == nil || record.ChallengeSHA256 != "" {
 		return ""
 	}
-	want := record.InheritedCheckpoint.SandboxRuntime
-	got := record.RestoreRuntime
-	if assigned := actor.GetStatus().GetWorkerAssignment().GetSandboxRuntime(); assigned != nil {
-		if current, _ := stampSandboxRuntime(assigned.GetSandboxClass(), assigned.GetVersion()); current != nil {
-			got = current
-		}
-	}
+	want, got := record.InheritedCheckpoint.SandboxRuntime, cmp.Or(assignedRuntime(actor), record.RestoreRuntime)
 	if got == nil && record.PreResumeRuntime != nil {
 		if now := d.fencedWorkerRuntime(ctx, record); now != nil && *now == *record.PreResumeRuntime {
-			got = record.PreResumeRuntime
+			got = now
 		}
 	}
 	if got == nil || *got == *want {

@@ -1,6 +1,6 @@
 // Copyright (c) 2026. MIT License - see LICENSE file for details.
 
-package substrate
+package kittest
 
 import (
 	"reflect"
@@ -8,22 +8,24 @@ import (
 	"time"
 
 	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
 	sdk "github.com/orka-agents/orka-workspace/sdk"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-func disableConditionFixture(t *testing.T, f *conditionContractFixture, admission string, staleSignals bool) {
+// Disable turns the provider off, optionally with broken admission and stale
+// readiness signals to withdraw.
+func (f *Fixture[R, P]) Disable(t *testing.T, admission string, staleSignals bool) {
 	t.Helper()
-	workspace := conditionContractWorkspace(t, *f)
+	workspace := f.Workspace(t)
 	provider := &api.ExecutionWorkspaceProvider{}
-	if err := f.client.Get(t.Context(), client.ObjectKey{Name: workspace.Spec.ProviderBinding.Name}, provider); err != nil {
+	if err := f.Client.Get(t.Context(), client.ObjectKey{Name: workspace.Spec.ProviderBinding.Name}, provider); err != nil {
 		t.Fatal(err)
 	}
 	provider.Spec.LifecycleState = api.ExecutionWorkspaceProviderDisabled
-	if err := f.client.Update(t.Context(), provider); err != nil {
+	if err := f.Client.Update(t.Context(), provider); err != nil {
 		t.Fatal(err)
 	}
 	switch admission {
@@ -54,27 +56,23 @@ func disableConditionFixture(t *testing.T, f *conditionContractFixture, admissio
 		}
 	}
 	status := workspace.Status.DeepCopy()
-	if err := f.client.Update(t.Context(), workspace); err != nil {
+	if err := f.Client.Update(t.Context(), workspace); err != nil {
 		t.Fatal(err)
 	}
 	workspace.Status = *status
-	if err := f.client.Status().Update(t.Context(), workspace); err != nil {
+	if err := f.Client.Status().Update(t.Context(), workspace); err != nil {
 		t.Fatal(err)
 	}
-	workspace = conditionContractWorkspace(t, *f)
+	workspace = f.Workspace(t)
 	for i := range f.coreConditions {
 		f.coreConditions[i] = *sdk.FindCondition(workspace.Status.Conditions, f.coreConditions[i].Type)
 	}
 }
 
-func reconcileDisabledFixture(t *testing.T, f conditionContractFixture) (ctrl.Result, error) {
+// AssertDisabled requires every continuation signal to be withdrawn.
+func (f *Fixture[R, P]) AssertDisabled(t *testing.T, provisioned metav1.ConditionStatus) *api.ExecutionWorkspace {
 	t.Helper()
-	return f.reconciler(f.client).Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKey{Namespace: f.request.Key.Namespace, Name: f.request.Key.Name}})
-}
-
-func assertDisabledSignals(t *testing.T, f conditionContractFixture, provisioned metav1.ConditionStatus) *api.ExecutionWorkspace {
-	t.Helper()
-	workspace := assertConditionContract(t, f, provisioned, metav1.ConditionFalse)
+	workspace := f.AssertConditions(t, provisioned, metav1.ConditionFalse)
 	if workspace.Status.AttachedEpoch != 0 || len(workspace.Status.Endpoints) != 0 || workspace.Status.ConnectionSecretRef != nil ||
 		workspace.Status.State == api.ExecutionWorkspaceStateReady || workspace.Status.State == api.ExecutionWorkspaceStateAttached {
 		t.Fatal("Disabled provider retained continuation signals")
@@ -91,42 +89,42 @@ func assertDisabledSignals(t *testing.T, f conditionContractFixture, provisioned
 	return workspace
 }
 
-func TestDisabledProviderWithdrawsSignalsWithoutProgressingAllocation(t *testing.T) {
+func disabledProviderWithdrawsSignalsWithoutProgressingAllocation[R any, P kit.RecordPointer[R]](t *testing.T, newFixture New[R, P]) {
 	for _, admission := range []string{"current", "missing", "stale", "withdrawn"} {
 		t.Run(admission, func(t *testing.T) {
-			f := newConditionContractFixture(t)
-			reconcileConditionContract(t, f)
-			waitForConditionReady(t, f)
-			identity := conditionContractWorkspace(t, f).Status.Allocation.Identity
-			before := journalProtectionMap(t, f, journalKey(f.request.Key)).DeepCopy()
-			disableConditionFixture(t, &f, admission, true)
-			result, err := reconcileDisabledFixture(t, f)
+			f := newFixture(t)
+			f.Reconcile(t)
+			f.WaitReady(t)
+			identity := f.Workspace(t).Status.Allocation.Identity
+			before := f.Journal(t, f.Journals(f.Client).Key(f.Request.Key)).DeepCopy()
+			f.Disable(t, admission, true)
+			result, err := f.Pass(t)
 			if err != nil || result.RequeueAfter <= time.Second {
 				t.Fatalf("Disabled observation spun or failed: %+v %v", result, err)
 			}
-			workspace := assertDisabledSignals(t, f, metav1.ConditionTrue)
+			workspace := f.AssertDisabled(t, metav1.ConditionTrue)
 			if workspace.Status.Allocation == nil || workspace.Status.Allocation.Identity != identity || workspace.Status.ExternalID != identity.AllocationID {
 				t.Fatal("Disabled observation discarded the exact live fence")
 			}
-			if !reflect.DeepEqual(before, journalProtectionMap(t, f, journalKey(f.request.Key))) {
+			if !reflect.DeepEqual(before, f.Journal(t, f.Journals(f.Client).Key(f.Request.Key))) {
 				t.Fatal("Disabled observation changed durable allocation intent")
 			}
 			workspace.Spec.DesiredState = api.ExecutionWorkspaceDesiredDeleted
-			workspace.Spec.Retirement = &api.WorkloadRetirement{Sequence: f.request.Sequence, Identity: identity, Action: api.WorkloadRetirementDelete}
+			workspace.Spec.Retirement = &api.WorkloadRetirement{Sequence: f.Request.Sequence, Identity: identity, Action: api.WorkloadRetirementDelete}
 			workspace.Generation++
-			if err := f.client.Update(t.Context(), workspace); err != nil {
+			if err := f.Client.Update(t.Context(), workspace); err != nil {
 				t.Fatal(err)
 			}
 			for range 25 {
-				if _, err := reconcileDisabledFixture(t, f); err != nil {
+				if _, err := f.Pass(t); err != nil {
 					t.Fatal(err)
 				}
-				f.tick()
-				if sdk.ConditionIsTrue(conditionContractWorkspace(t, f).Status.Conditions, string(api.ConditionWorkspaceFinalized)) {
+				f.Tick()
+				if sdk.ConditionIsTrue(f.Workspace(t).Status.Conditions, string(api.ConditionWorkspaceFinalized)) {
 					break
 				}
 			}
-			workspace = assertConditionContract(t, f, metav1.ConditionFalse, metav1.ConditionTrue)
+			workspace = f.AssertConditions(t, metav1.ConditionFalse, metav1.ConditionTrue)
 			if workspace.Status.Allocation.Identity != identity || workspace.Status.State != api.ExecutionWorkspaceStateDeleted ||
 				sdk.ValidateDeletedDisposition(workspace.Status.Disposition, workspace.Spec.Lifecycle.DeletionPolicy) != nil {
 				t.Fatal("Disabled provider did not finish exact policy-compliant retirement")
@@ -135,44 +133,44 @@ func TestDisabledProviderWithdrawsSignalsWithoutProgressingAllocation(t *testing
 	}
 }
 
-func TestDisabledProviderNeverAllocatesAndUsesHeartbeat(t *testing.T) {
-	f := newConditionContractFixture(t)
+func disabledProviderNeverAllocatesAndUsesHeartbeat[R any, P kit.RecordPointer[R]](t *testing.T, newFixture New[R, P]) {
+	f := newFixture(t)
 	before := &corev1.ConfigMapList{}
-	if err := f.client.List(t.Context(), before); err != nil {
+	if err := f.Client.List(t.Context(), before); err != nil {
 		t.Fatal(err)
 	}
-	disableConditionFixture(t, &f, "missing", false)
-	result, err := reconcileDisabledFixture(t, f)
+	f.Disable(t, "missing", false)
+	result, err := f.Pass(t)
 	if err != nil || result.RequeueAfter <= time.Second {
 		t.Fatalf("Disabled no-allocation observation spun or failed: %+v %v", result, err)
 	}
-	workspace := assertDisabledSignals(t, f, metav1.ConditionFalse)
+	workspace := f.AssertDisabled(t, metav1.ConditionFalse)
 	if workspace.Status.Allocation != nil || workspace.Status.Disposition != nil {
 		t.Fatal("Disabled provider fabricated an allocation or cleanup")
 	}
 	after := &corev1.ConfigMapList{}
-	if err := f.client.List(t.Context(), after); err != nil || !reflect.DeepEqual(before, after) {
+	if err := f.Client.List(t.Context(), after); err != nil || !reflect.DeepEqual(before, after) {
 		t.Fatal("Disabled provider created allocation intent")
 	}
 }
 
-func TestDisabledProviderLostJournalPreservesUncertaintyAndFence(t *testing.T) {
-	f := newConditionContractFixture(t)
-	reconcileConditionContract(t, f)
-	identity := conditionContractWorkspace(t, f).Status.Allocation.Identity
-	cm := journalProtectionMap(t, f, journalKey(f.request.Key))
+func disabledProviderLostJournalPreservesUncertaintyAndFence[R any, P kit.RecordPointer[R]](t *testing.T, newFixture New[R, P]) {
+	f := newFixture(t)
+	f.Reconcile(t)
+	identity := f.Workspace(t).Status.Allocation.Identity
+	cm := f.Journal(t, f.Journals(f.Client).Key(f.Request.Key))
 	cm.Finalizers = nil
-	if err := f.client.Update(t.Context(), cm); err != nil {
+	if err := f.Client.Update(t.Context(), cm); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.client.Delete(t.Context(), cm); err != nil {
+	if err := f.Client.Delete(t.Context(), cm); err != nil {
 		t.Fatal(err)
 	}
-	disableConditionFixture(t, &f, "missing", true)
-	if _, err := reconcileDisabledFixture(t, f); err == nil {
+	f.Disable(t, "missing", true)
+	if _, err := f.Pass(t); err == nil {
 		t.Fatal("Disabled provider interpreted lost recovery evidence as absence")
 	}
-	workspace := assertDisabledSignals(t, f, metav1.ConditionUnknown)
+	workspace := f.AssertDisabled(t, metav1.ConditionUnknown)
 	if workspace.Status.Allocation == nil || workspace.Status.Allocation.Identity != identity || workspace.Status.Allocation.State != sdk.AllocationPending ||
 		workspace.Status.Disposition != nil || workspace.Status.State == api.ExecutionWorkspaceStateDeleted {
 		t.Fatal("Disabled missing-journal observation discarded its fence or claimed cleanup")

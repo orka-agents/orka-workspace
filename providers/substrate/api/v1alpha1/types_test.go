@@ -36,12 +36,12 @@ func TestTypesRegisterAndDeepCopy(t *testing.T) {
 		TemplateRef: SubstrateTemplateReference{Name: "template"}, Suspend: &SubstrateSuspendPolicy{Mode: SubstrateSuspendModeDataOnly},
 		Retention: &RetentionPolicy{MaxSuspendedWorkspaces: &limit},
 	}}
-	copy := original.DeepCopy()
-	copy.Labels["owner"] = "copy"
-	copy.Spec.Suspend.Mode = "Full"
-	*copy.Spec.Retention.MaxSuspendedWorkspaces = 9
+	copied := original.DeepCopy()
+	copied.Labels["owner"] = "copy"
+	copied.Spec.Suspend.Mode = "Full"
+	*copied.Spec.Retention.MaxSuspendedWorkspaces = 9
 	if original.Labels["owner"] != "original" || original.Spec.Suspend.Mode != SubstrateSuspendModeDataOnly || *original.Spec.Retention.MaxSuspendedWorkspaces != 2 {
-		t.Fatal("deep copy shares mutable profile data")
+		t.Fatal("deep copied shares mutable profile data")
 	}
 }
 

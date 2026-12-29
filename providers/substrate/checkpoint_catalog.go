@@ -1,23 +1,23 @@
 package substrate
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 
 	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
 	pb "github.com/orka-agents/orka-workspace/providers/substrate/nativepb"
 	sdk "github.com/orka-agents/orka-workspace/sdk"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
@@ -32,6 +32,9 @@ const (
 	legacyCatalogVersion = "substrate.workspace.checkpoint.v1"
 	exportLabel          = "substrate.workspace.orka.ai/checkpoint-uid"
 	exportDataKey        = "export.json"
+
+	maxCheckpointRecordBytes = 512 << 10
+	maxCatalogOwners         = 2048
 )
 
 // Owners are exact Kubernetes object lifetimes. A false entry is a release
@@ -75,143 +78,218 @@ type checkpointTransfer struct {
 	Revision string            `json:"revision"`
 }
 
+// decodeRecord reads one bounded JSON record from a provider ConfigMap.
+func decodeRecord(cm *corev1.ConfigMap, key string, out any) error {
+	raw := []byte(cm.Data[key])
+	if len(raw) == 0 || len(raw) > maxCheckpointRecordBytes || json.Unmarshal(raw, out) != nil {
+		return fmt.Errorf("checkpoint record %s is missing, oversized or unreadable", key)
+	}
+	return nil
+}
+
+func encodeRecord(cm *corev1.ConfigMap, key string, record any) error {
+	data, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+	if len(data) > maxCheckpointRecordBytes {
+		return fmt.Errorf("checkpoint record %s exceeds its limit", key)
+	}
+	cm.Data = map[string]string{key: string(data)}
+	return nil
+}
+
+func derivedKey(namespace, prefix, identity string) types.NamespacedName {
+	return types.NamespacedName{Namespace: namespace, Name: kit.ObjectName(prefix, identity)}
+}
+
 func catalogKey(namespace, tagUID string) types.NamespacedName {
-	return types.NamespacedName{Namespace: namespace, Name: "substrate-data-" + strings.TrimPrefix(digest([]byte(tagUID)), "sha256:")[:40]}
+	return derivedKey(namespace, "substrate-data-", tagUID)
 }
+
 func exportKey(namespace string, uid types.UID) types.NamespacedName {
-	return types.NamespacedName{Namespace: namespace, Name: "substrate-export-" + strings.TrimPrefix(digest([]byte(uid)), "sha256:")[:40]}
+	return derivedKey(namespace, "substrate-export-", string(uid))
 }
+
+const (
+	workspaceOwnerKind  = "workspace"
+	checkpointOwnerKind = "checkpoint"
+)
+
+func artifactOwner(kind, namespace, name string, uid types.UID) string {
+	return kind + ":" + namespace + "/" + name + ":" + string(uid)
+}
+
 func workspaceArtifactOwner(key sdk.AllocationKey) string {
-	return "workspace:" + key.Namespace + "/" + key.Name + ":" + string(key.WorkspaceUID)
+	return artifactOwner(workspaceOwnerKind, key.Namespace, key.Name, key.WorkspaceUID)
 }
+
 func publicArtifactOwner(checkpoint *api.ExecutionWorkspaceCheckpoint) string {
-	return "checkpoint:" + checkpoint.Namespace + "/" + checkpoint.Name + ":" + string(checkpoint.UID)
+	return artifactOwner(checkpointOwnerKind, checkpoint.Namespace, checkpoint.Name, checkpoint.UID)
 }
+
+// publicOwner and sourceOwner are the two references an export moves between.
+func (index *checkpointExport) publicOwner(namespace string) string {
+	return artifactOwner(checkpointOwnerKind, namespace, index.Checkpoint.Name, index.Checkpoint.UID)
+}
+
+func (index *checkpointExport) sourceOwner(namespace string) string {
+	return artifactOwner(workspaceOwnerKind, namespace, index.SourceWorkspace.Name, index.SourceWorkspace.UID)
+}
+
 func artifactDigest(checkpoint checkpointRecord) (string, error) {
 	data, err := json.Marshal(checkpoint)
-	return digest(data), err
+	return kit.Digest(data), err
 }
-func activeOwners(artifact *checkpointArtifact) int {
-	n := 0
-	for _, active := range artifact.Owners {
+
+func (a *checkpointArtifact) active() bool {
+	for _, active := range a.Owners {
 		if active {
-			n++
+			return true
 		}
 	}
-	return n
+	return false
 }
+
+// release turns one owner into a tombstone; losing the last one starts
+// collection.
+func (a *checkpointArtifact) release(owner string) {
+	a.Owners[owner] = false
+	a.Deleting = a.Deleting || !a.active()
+}
+
+func (r *catalogReference) complete() bool { return r != nil && kit.Present(r.Name, r.UID, r.Digest) }
+
+// labeled reports that an object carries every expected label. Operators may
+// add their own.
+func labeled(object client.Object, expected map[string]string) bool {
+	for key, value := range expected {
+		if object.GetLabels()[key] != value {
+			return false
+		}
+	}
+	return true
+}
+
+func catalogLabels(provider types.UID) map[string]string {
+	return map[string]string{catalogLabel: catalogVersion, providerLabel: string(provider)}
+}
+
 func artifactReference(cm *corev1.ConfigMap, artifact *checkpointArtifact) *catalogReference {
 	return &catalogReference{Name: cm.Name, UID: string(cm.UID), Digest: artifact.Digest}
 }
 
 func (d *Lifecycle) readCatalog(ctx context.Context, key types.NamespacedName) (*corev1.ConfigMap, *checkpointArtifact, error) {
 	cm := &corev1.ConfigMap{}
-	if err := d.client.Get(ctx, key, cm); err != nil {
+	if err := d.Client.Get(ctx, key, cm); err != nil {
 		return nil, nil, err
 	}
-	raw := cm.Data[catalogDataKey]
-	if len(raw) == 0 || len(raw) > 512<<10 {
-		return nil, nil, fmt.Errorf("checkpoint catalog size is invalid")
-	}
+	artifact, err := decodeCatalog(cm)
+	return cm, artifact, err
+}
+
+func decodeCatalog(cm *corev1.ConfigMap) (*checkpointArtifact, error) {
 	if cm.Labels[catalogLabel] == legacyCatalogVersion {
-		return nil, nil, errLegacyNativeState
+		return nil, errLegacyNativeState
 	}
 	artifact := &checkpointArtifact{}
-	if err := json.Unmarshal([]byte(raw), artifact); err != nil {
-		return nil, nil, fmt.Errorf("checkpoint catalog is unreadable")
+	if err := decodeRecord(cm, catalogDataKey, artifact); err != nil {
+		return nil, err
 	}
 	if artifact.TemplateSpec == nil || !compatibleRuntimePool(artifact.RuntimePoolSpec, artifact.RuntimePoolSpec) {
-		return nil, nil, fmt.Errorf("checkpoint catalog has no valid immutable template or worker specification")
+		return nil, fmt.Errorf("checkpoint catalog has no valid immutable template or worker specification")
 	}
-	hash, err := artifactDigest(artifact.Checkpoint)
+	checkpoint := artifact.Checkpoint
+	hash, err := artifactDigest(checkpoint)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	templateHash, err := templateDigest(artifact.TemplateSpec)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	if artifact.Version != catalogVersion || artifact.Checkpoint.Atespace == "" || artifact.Checkpoint.Tag.UID == "" || artifact.Checkpoint.Template.UID == "" || artifact.Checkpoint.SnapshotURI == "" || artifact.Checkpoint.CreatedAt.IsZero() || artifact.Placement.UID == "" || artifact.Digest != hash || artifact.Checkpoint.Template.Digest != templateHash || artifact.Owners == nil || artifact.ProviderBinding.UID == "" || cm.UID == "" || key != catalogKey(cm.Namespace, artifact.Checkpoint.Tag.UID) || cm.Labels[catalogLabel] != catalogVersion || cm.Labels[providerLabel] != string(artifact.ProviderBinding.UID) || (artifact.Collected && (!artifact.Deleting || activeOwners(artifact) != 0)) {
-		return nil, nil, fmt.Errorf("checkpoint catalog identity or immutable provenance is invalid")
+	identified := cm.UID != "" && artifact.Version == catalogVersion && client.ObjectKeyFromObject(cm) == catalogKey(cm.Namespace, checkpoint.Tag.UID) &&
+		labeled(cm, catalogLabels(artifact.ProviderBinding.UID))
+	complete := kit.Present(checkpoint.Atespace, checkpoint.Tag.UID, checkpoint.Template.UID, checkpoint.SnapshotURI, string(artifact.Placement.UID), string(artifact.ProviderBinding.UID)) &&
+		!checkpoint.CreatedAt.IsZero() && artifact.Owners != nil && artifact.Digest == hash && checkpoint.Template.Digest == templateHash
+	if !identified || !complete || artifact.Collected && (!artifact.Deleting || artifact.active()) {
+		return nil, fmt.Errorf("checkpoint catalog identity or immutable provenance is invalid")
 	}
-	return cm, artifact, nil
+	return artifact, nil
 }
+
 func (d *Lifecycle) readCatalogReference(ctx context.Context, namespace string, ref *catalogReference) (*corev1.ConfigMap, *checkpointArtifact, error) {
-	if ref == nil || ref.Name == "" || ref.UID == "" || ref.Digest == "" {
+	if !ref.complete() {
 		return nil, nil, fmt.Errorf("checkpoint catalog reference is incomplete")
 	}
 	cm, artifact, err := d.readCatalog(ctx, types.NamespacedName{Namespace: namespace, Name: ref.Name})
 	if err != nil {
 		return nil, nil, err
 	}
-	if string(cm.UID) != ref.UID || artifact.Digest != ref.Digest {
+	if *artifactReference(cm, artifact) != *ref {
 		return nil, nil, sdk.ErrStaleIdentity
 	}
 	return cm, artifact, nil
 }
+
 func (d *Lifecycle) saveCatalog(ctx context.Context, cm *corev1.ConfigMap, artifact *checkpointArtifact) error {
-	data, err := json.Marshal(artifact)
-	if err != nil {
+	if err := encodeRecord(cm, catalogDataKey, artifact); err != nil {
 		return err
 	}
-	if len(data) > 512<<10 {
-		return fmt.Errorf("checkpoint catalog exceeds its record limit")
-	}
-	cm.Data = map[string]string{catalogDataKey: string(data)}
-	if cm.ResourceVersion == "" {
-		cm.Labels = map[string]string{catalogLabel: catalogVersion, providerLabel: string(artifact.ProviderBinding.UID)}
-		cm.Finalizers = []string{catalogFinalizer}
-		return d.client.Create(ctx, cm)
-	}
-	return d.client.Update(ctx, cm)
+	return d.Client.Update(ctx, cm)
+}
+
+// updateCatalog changes one exact artifact, unless change reports no need.
+func (d *Lifecycle) updateCatalog(ctx context.Context, namespace string, ref *catalogReference, change func(*corev1.ConfigMap, *checkpointArtifact) (bool, error)) error {
+	return kit.Retry(func() error {
+		cm, artifact, err := d.readCatalogReference(ctx, namespace, ref)
+		if err != nil {
+			return err
+		}
+		if changed, err := change(cm, artifact); err != nil || !changed {
+			return err
+		}
+		return d.saveCatalog(ctx, cm, artifact)
+	})
 }
 
 // registerCheckpoint publishes checkpoint to the catalog. It reports recovered
 // when the catalog already held this checkpoint, in which case checkpoint now
 // carries the catalog's first completion time.
 func (d *Lifecycle) registerCheckpoint(ctx context.Context, record *journalRecord, checkpoint *checkpointRecord) (reference *catalogReference, recovered bool, err error) {
-	err = retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-		recovered = false
+	err = kit.Retry(func() error {
 		key := catalogKey(record.Request.Key.Namespace, checkpoint.Tag.UID)
+		workspace, err := kit.Workspace(ctx, d.Client, record.Request.Key)
+		if err != nil {
+			return err
+		}
 		cm, artifact, err := d.readCatalog(ctx, key)
-		if err != nil && !apierrors.IsNotFound(err) {
-			return err
-		}
-		workspace := &api.ExecutionWorkspace{}
-		if err := d.client.Get(ctx, clientKey(record.Request.Key), workspace); err != nil {
-			return err
-		}
-		if workspace.UID != record.Request.Key.WorkspaceUID || workspace.Spec.ProviderBinding.UID != record.Request.Key.ProviderUID {
-			return sdk.ErrStaleIdentity
-		}
-		owner := workspaceArtifactOwner(record.Request.Key)
-		if artifact != nil {
-			// Recover the first completion time after a catalog write whose
-			// journal write or API response was lost.
-			checkpoint.CreatedAt = artifact.Checkpoint.CreatedAt
-			// A catalog written before runtime stamping keeps its published,
-			// unstamped record: its Tag digest already pins the snapshot, and
-			// an unstamped checkpoint only forgoes cross-runtime classification.
-			if artifact.Checkpoint.SandboxRuntime == nil {
-				checkpoint.SandboxRuntime = nil
-			}
-			if artifact.Deleting || cm.DeletionTimestamp != nil || !reflect.DeepEqual(*checkpoint, artifact.Checkpoint) || artifact.ClassBinding != workspace.Spec.ClassBinding || artifact.ProviderBinding != workspace.Spec.ProviderBinding || !artifact.Owners[owner] || !proto.Equal(artifact.TemplateSpec, record.TemplateSpec) || !compatibleRuntimePool(artifact.RuntimePoolSpec, record.RuntimePoolSpec) {
-				return sdk.ErrRequestConflict
-			}
+		if recovered = err == nil; recovered {
 			reference = artifactReference(cm, artifact)
-			recovered = true
-			return nil
+			return recoverRegistration(cm, artifact, workspace, record, checkpoint)
+		}
+		if !apierrors.IsNotFound(err) {
+			return err
 		}
 		hash, err := artifactDigest(*checkpoint)
 		if err != nil {
 			return err
 		}
-		artifact = &checkpointArtifact{Version: catalogVersion, Digest: hash, Checkpoint: *checkpoint, TemplateSpec: proto.Clone(record.TemplateSpec).(*pb.ActorTemplate), RuntimePoolSpec: append(json.RawMessage(nil), record.RuntimePoolSpec...), RuntimePoolOperatorLabels: operatorPoolLabels(record), Placement: record.Placement, SourceWorkspace: api.ObjectIdentityReference{Name: workspace.Name, UID: workspace.UID}, ClassBinding: workspace.Spec.ClassBinding, ProviderBinding: workspace.Spec.ProviderBinding, Owners: map[string]bool{owner: true}}
-		cm = &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name}}
-		if err := d.saveCatalog(ctx, cm, artifact); err != nil {
-			if apierrors.IsAlreadyExists(err) {
-				return apierrors.NewConflict(corev1.Resource("configmaps"), cm.Name, err)
-			}
+		binding := workspace.Spec
+		artifact = &checkpointArtifact{
+			Version: catalogVersion, Digest: hash, Checkpoint: *checkpoint, TemplateSpec: record.TemplateSpec,
+			RuntimePoolSpec: record.RuntimePoolSpec, RuntimePoolOperatorLabels: operatorPoolLabels(record), Placement: record.Placement,
+			SourceWorkspace: api.ObjectIdentityReference{Name: workspace.Name, UID: workspace.UID}, ClassBinding: binding.ClassBinding, ProviderBinding: binding.ProviderBinding,
+			Owners: map[string]bool{workspaceArtifactOwner(record.Request.Key): true},
+		}
+		cm = &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+			Namespace: key.Namespace, Name: key.Name, Finalizers: []string{catalogFinalizer},
+			Labels: catalogLabels(binding.ProviderBinding.UID),
+		}}
+		if err := encodeRecord(cm, catalogDataKey, artifact); err != nil {
+			return err
+		}
+		if err := kit.CreateOnce(ctx, d.Client, cm); err != nil {
 			return err
 		}
 		reference = artifactReference(cm, artifact)
@@ -219,42 +297,49 @@ func (d *Lifecycle) registerCheckpoint(ctx context.Context, record *journalRecor
 	})
 	return reference, recovered, err
 }
+
+// recoverRegistration adopts a catalog write whose journal write or API
+// response was lost, requiring it to be exactly this capture.
+func recoverRegistration(cm *corev1.ConfigMap, artifact *checkpointArtifact, workspace *api.ExecutionWorkspace, record *journalRecord, checkpoint *checkpointRecord) error {
+	checkpoint.CreatedAt = artifact.Checkpoint.CreatedAt
+	// A catalog written before runtime stamping keeps its published, unstamped
+	// record: its Tag digest already pins the snapshot, and an unstamped
+	// checkpoint only forgoes cross-runtime classification.
+	if artifact.Checkpoint.SandboxRuntime == nil {
+		checkpoint.SandboxRuntime = nil
+	}
+	if artifact.Deleting || cm.DeletionTimestamp != nil || !reflect.DeepEqual(*checkpoint, artifact.Checkpoint) || artifact.ClassBinding != workspace.Spec.ClassBinding || artifact.ProviderBinding != workspace.Spec.ProviderBinding ||
+		!artifact.Owners[workspaceArtifactOwner(record.Request.Key)] || !proto.Equal(artifact.TemplateSpec, record.TemplateSpec) || !compatibleRuntimePool(artifact.RuntimePoolSpec, record.RuntimePoolSpec) {
+		return sdk.ErrRequestConflict
+	}
+	return nil
+}
+
+// acquireCatalog adds an owner while another one still holds the artifact.
 func (d *Lifecycle) acquireCatalog(ctx context.Context, namespace string, ref *catalogReference, from, owner string) error {
-	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-		cm, artifact, err := d.readCatalogReference(ctx, namespace, ref)
-		if err != nil {
-			return err
-		}
-		if artifact.Deleting || cm.DeletionTimestamp != nil {
-			return fmt.Errorf("checkpoint is being collected")
-		}
-		if artifact.Owners[owner] {
-			return nil
-		}
-		if !artifact.Owners[from] {
-			return fmt.Errorf("checkpoint source released its reference before acquisition")
-		}
-		if len(artifact.Owners) >= 2048 {
-			return fmt.Errorf("checkpoint reference limit reached")
+	return d.updateCatalog(ctx, namespace, ref, func(cm *corev1.ConfigMap, artifact *checkpointArtifact) (bool, error) {
+		switch {
+		case artifact.Deleting || cm.DeletionTimestamp != nil:
+			return false, fmt.Errorf("checkpoint is being collected")
+		case artifact.Owners[owner]:
+			return false, nil
+		case !artifact.Owners[from]:
+			return false, fmt.Errorf("checkpoint source released its reference before acquisition")
+		case len(artifact.Owners) >= maxCatalogOwners:
+			return false, fmt.Errorf("checkpoint reference limit reached")
 		}
 		artifact.Owners[owner] = true
-		return d.saveCatalog(ctx, cm, artifact)
+		return true, nil
 	})
 }
+
 func (d *Lifecycle) releaseCatalog(ctx context.Context, namespace string, ref *catalogReference, owner string) error {
-	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-		cm, artifact, err := d.readCatalogReference(ctx, namespace, ref)
-		if err != nil {
-			return err
+	return d.updateCatalog(ctx, namespace, ref, func(_ *corev1.ConfigMap, artifact *checkpointArtifact) (bool, error) {
+		held := artifact.Owners[owner]
+		if held {
+			artifact.release(owner)
 		}
-		if !artifact.Owners[owner] {
-			return nil
-		}
-		artifact.Owners[owner] = false
-		if activeOwners(artifact) == 0 {
-			artifact.Deleting = true
-		}
-		return d.saveCatalog(ctx, cm, artifact)
+		return held, nil
 	})
 }
 
@@ -262,191 +347,165 @@ func (d *Lifecycle) releaseCatalog(ctx context.Context, namespace string, ref *c
 // references cannot be verified against the v1 backend.
 func (d *Lifecycle) listCatalogs(ctx context.Context, namespace string) ([]corev1.ConfigMap, error) {
 	list := &corev1.ConfigMapList{}
-	options := []client.ListOption{client.HasLabels{catalogLabel}}
-	if namespace != "" {
-		options = append(options, client.InNamespace(namespace))
-	}
-	if err := d.client.List(ctx, list, options...); err != nil {
+	if err := d.Client.List(ctx, list, client.HasLabels{catalogLabel}, client.InNamespace(namespace)); err != nil {
 		return nil, err
 	}
-	items := list.Items[:0]
-	for _, item := range list.Items {
-		switch item.Labels[catalogLabel] {
-		case catalogVersion:
-			items = append(items, item)
-		case legacyCatalogVersion:
-			return nil, errLegacyNativeState
-		}
+	if slices.ContainsFunc(list.Items, func(item corev1.ConfigMap) bool { return item.Labels[catalogLabel] == legacyCatalogVersion }) {
+		return nil, errLegacyNativeState
 	}
-	return items, nil
+	return slices.DeleteFunc(list.Items, func(item corev1.ConfigMap) bool { return item.Labels[catalogLabel] != catalogVersion }), nil
 }
-func (d *Lifecycle) catalogReferenced(ctx context.Context, namespace, atespace, uid string, template bool, excluding string) (bool, error) {
+
+func tagReference(checkpoint checkpointRecord) nativeReference      { return checkpoint.Tag }
+func templateReference(checkpoint checkpointRecord) nativeReference { return checkpoint.Template }
+
+// catalogReferenced reports a catalog other than excluding whose artifact
+// still needs the native object with this UID.
+func (d *Lifecycle) catalogReferenced(ctx context.Context, namespace, atespace, uid string, reference func(checkpointRecord) nativeReference, excluding string) (bool, error) {
 	items, err := d.listCatalogs(ctx, namespace)
 	if err != nil {
 		return false, err
 	}
-	for _, item := range items {
-		if item.Name == excluding {
+	for i := range items {
+		if items[i].Name == excluding {
 			continue
 		}
-		_, artifact, err := d.readCatalog(ctx, client.ObjectKeyFromObject(&item))
+		artifact, err := decodeCatalog(&items[i])
 		if err != nil {
 			return false, err
 		}
-		if artifact.Collected || artifact.Checkpoint.Atespace != atespace {
-			continue
-		}
-		ref := artifact.Checkpoint.Tag
-		if template {
-			ref = artifact.Checkpoint.Template
-		}
-		if uid != "" && ref.UID == uid {
+		if !artifact.Collected && artifact.Checkpoint.Atespace == atespace && uid != "" && reference(artifact.Checkpoint).UID == uid {
 			return true, nil
 		}
 	}
 	return false, nil
 }
-func (d *Lifecycle) catalogTagReferenced(ctx context.Context, namespace, atespace, uid string) (bool, error) {
-	return d.catalogReferenced(ctx, namespace, atespace, uid, false, "")
-}
-func (d *Lifecycle) catalogTemplateReferenced(ctx context.Context, namespace, atespace, uid string) (bool, error) {
-	return d.catalogReferenced(ctx, namespace, atespace, uid, true, "")
-}
 
-func ownerObject(owner string) (client.Object, types.NamespacedName, types.UID, error) {
-	kind, rest, ok := strings.Cut(owner, ":")
-	path, uid, hasUID := strings.Cut(rest, ":")
-	namespace, name, hasNamespace := strings.Cut(path, "/")
-	if !ok || !hasUID || !hasNamespace || namespace == "" || name == "" || uid == "" {
-		return nil, types.NamespacedName{}, "", fmt.Errorf("checkpoint owner identity is invalid")
-	}
+// ownerLifetime reports whether an artifact owner's exact object still exists.
+func (d *Lifecycle) ownerLifetime(ctx context.Context, namespace, owner string) (bool, error) {
+	kind, rest, _ := strings.Cut(owner, ":")
+	path, uid, _ := strings.Cut(rest, ":")
+	ownerNamespace, name, _ := strings.Cut(path, "/")
 	var object client.Object
 	switch kind {
-	case "workspace":
+	case workspaceOwnerKind:
 		object = &api.ExecutionWorkspace{}
-	case "checkpoint":
+	case checkpointOwnerKind:
 		object = &api.ExecutionWorkspaceCheckpoint{}
-	default:
-		return nil, types.NamespacedName{}, "", fmt.Errorf("checkpoint owner kind is invalid")
 	}
-	return object, types.NamespacedName{Namespace: namespace, Name: name}, types.UID(uid), nil
+	if object == nil || name == "" || uid == "" || ownerNamespace != namespace {
+		return false, fmt.Errorf("checkpoint owner identity is invalid")
+	}
+	found, err := kit.Find(ctx, d.Client, types.NamespacedName{Namespace: namespace, Name: name}, object)
+	return found && object.GetUID() == types.UID(uid), err
 }
 
-// Native deletion is retried by observation. Catalog tombstones outlive source
-// finalization, so a missing live catalog cannot be mistaken for completed GC.
-func (d *Lifecycle) collectCatalog(ctx context.Context, key types.NamespacedName) (bool, error) {
+// collectCatalog deletes an unowned artifact's native objects, then the
+// catalog itself. Deletion is retried by observation. Tombstones outlive
+// source finalization, so a missing live catalog cannot be mistaken for
+// completed collection. A catalog still held by any owner is complete.
+func (d *Lifecycle) collectCatalog(ctx context.Context, key types.NamespacedName) error {
 	cm, artifact, err := d.readCatalog(ctx, key)
-	if apierrors.IsNotFound(err) {
-		return true, nil
+	if apierrors.IsNotFound(err) || err == nil && artifact.active() {
+		return nil
 	}
 	if err != nil {
-		return false, err
-	}
-	if activeOwners(artifact) != 0 {
-		return true, nil
+		return err
 	}
 	if !artifact.Deleting {
 		artifact.Deleting = true
-		return false, d.saveCatalog(ctx, cm, artifact)
+		if err := d.saveCatalog(ctx, cm, artifact); err != nil {
+			return err
+		}
 	}
 	if !artifact.Collected {
-		checkpoint := &artifact.Checkpoint
-		tag, err := d.control.GetTag(ctx, &pb.GetTagRequest{Tag: &pb.ObjectRef{Atespace: checkpoint.Atespace, Name: checkpoint.Tag.Name}})
-		if err != nil && status.Code(err) != codes.NotFound {
-			return false, err
-		}
-		if tag != nil {
-			if err := d.verifyCheckpoint(ctx, checkpoint); err != nil {
-				return false, err
-			}
-			if _, err := d.control.DeleteTag(ctx, &pb.DeleteTagRequest{Tag: &pb.ObjectRef{Atespace: checkpoint.Atespace, Name: checkpoint.Tag.Name}, Options: &pb.DeleteOptions{Uid: checkpoint.Tag.UID}}); err != nil && status.Code(err) != codes.NotFound {
-				return false, err
-			}
-			return false, nil
-		}
-		referenced, err := d.catalogReferenced(ctx, key.Namespace, checkpoint.Atespace, checkpoint.Template.UID, true, cm.Name)
-		if err != nil {
-			return false, err
-		}
-		if !referenced {
-			template, err := d.control.GetActorTemplate(ctx, &pb.GetActorTemplateRequest{ActorTemplate: &pb.ObjectRef{Atespace: checkpoint.Atespace, Name: checkpoint.Template.Name}})
-			if err != nil && status.Code(err) != codes.NotFound {
-				return false, err
-			}
-			if template != nil {
-				if err := d.verifyTemplate(ctx, checkpoint.Atespace, checkpoint.Template); err != nil {
-					return false, err
-				}
-				if _, err := d.control.DeleteActorTemplate(ctx, &pb.DeleteActorTemplateRequest{ActorTemplate: &pb.ObjectRef{Atespace: checkpoint.Atespace, Name: checkpoint.Template.Name}, Options: &pb.DeleteOptions{Uid: checkpoint.Template.UID}}); err != nil && status.Code(err) != codes.NotFound {
-					return false, err
-				}
-				return false, nil
-			}
+		if err := d.collectNative(ctx, cm, &artifact.Checkpoint); err != nil {
+			return err
 		}
 		artifact.Collected = true
 		if err := d.saveCatalog(ctx, cm, artifact); err != nil {
-			return false, err
+			return err
 		}
 	}
-	pending, err := d.catalogExportReleasePending(ctx, cm, artifact)
-	if err != nil || pending {
-		return pending, err
+	if held, err := d.catalogExportReleasePending(ctx, cm, artifact); err != nil || held {
+		return err
 	}
 	for owner := range artifact.Owners {
-		object, key, uid, err := ownerObject(owner)
-		if err != nil {
-			return false, err
-		}
-		if err := d.client.Get(ctx, key, object); err != nil && !apierrors.IsNotFound(err) {
-			return false, err
-		}
-		if object.GetUID() == uid {
-			return true, nil
+		if exists, err := d.ownerLifetime(ctx, cm.Namespace, owner); err != nil || exists {
+			return err
 		}
 	}
 	if controllerutil.RemoveFinalizer(cm, catalogFinalizer) {
-		if err := d.client.Update(ctx, cm); err != nil {
-			return false, err
+		if err := d.Client.Update(ctx, cm); err != nil {
+			return err
 		}
 	}
-	uid := cm.UID
-	return true, client.IgnoreNotFound(d.client.Delete(ctx, cm, client.Preconditions{UID: &uid}))
+	return client.IgnoreNotFound(d.Client.Delete(ctx, cm, client.Preconditions{UID: &cm.UID}))
 }
 
-func (d *Lifecycle) releaseRecordArtifacts(ctx context.Context, record *journalRecord) (bool, error) {
-	namespace := record.Request.Key.Namespace
+// collectNative deletes the Tag, then its template once nothing references it.
+func (d *Lifecycle) collectNative(ctx context.Context, cm *corev1.ConfigMap, checkpoint *checkpointRecord) error {
+	tag, err := optional(d.control.GetTag(ctx, &pb.GetTagRequest{Tag: &pb.ObjectRef{Atespace: checkpoint.Atespace, Name: checkpoint.Tag.Name}}))
+	if err != nil {
+		return err
+	}
+	if tag != nil {
+		if err := d.verifyCheckpoint(ctx, checkpoint); err != nil {
+			return err
+		}
+		// Another collector may delete the Tag first: the template still
+		// needs its own pass.
+		return cmp.Or(d.retireTag(ctx, checkpoint.Atespace, checkpoint.Tag), kit.ErrPending)
+	}
+	referenced, err := d.catalogReferenced(ctx, cm.Namespace, checkpoint.Atespace, checkpoint.Template.UID, templateReference, cm.Name)
+	if err != nil || referenced {
+		return err
+	}
+	template, err := optional(d.template(ctx, checkpoint.Atespace, checkpoint.Template.Name))
+	if err != nil || template == nil {
+		return err
+	}
+	if err := d.verifyTemplate(ctx, checkpoint.Atespace, checkpoint.Template); err != nil {
+		return err
+	}
+	return d.retireTemplate(ctx, checkpoint.Atespace, checkpoint.Template)
+}
+
+// releaseArtifacts gives up every catalog reference this workspace holds.
+// Capture or import ownership can commit before its journal write is lost, so
+// the catalogs themselves are searched too.
+func (d *Lifecycle) releaseArtifacts(ctx context.Context, record *journalRecord) error {
+	namespace, owner := record.Request.Key.Namespace, workspaceArtifactOwner(record.Request.Key)
 	refs := map[string]*catalogReference{}
 	for _, ref := range []*catalogReference{record.CheckpointCatalog, record.InheritedCatalog} {
-		if ref != nil {
-			if _, _, err := d.readCatalogReference(ctx, namespace, ref); err != nil {
-				return false, err
-			}
-			refs[ref.Name] = ref
+		if ref == nil {
+			continue
 		}
+		if _, _, err := d.readCatalogReference(ctx, namespace, ref); err != nil {
+			return err
+		}
+		refs[ref.Name] = ref
 	}
-	// Capture/import ownership can commit before its journal write is lost.
 	items, err := d.listCatalogs(ctx, namespace)
 	if err != nil {
-		return false, err
+		return err
 	}
-	owner := workspaceArtifactOwner(record.Request.Key)
-	for _, item := range items {
-		cm, artifact, err := d.readCatalog(ctx, client.ObjectKeyFromObject(&item))
+	for i := range items {
+		artifact, err := decodeCatalog(&items[i])
 		if err != nil {
-			return false, err
+			return err
 		}
 		if _, recorded := artifact.Owners[owner]; recorded {
-			refs[cm.Name] = artifactReference(cm, artifact)
+			refs[items[i].Name] = artifactReference(&items[i], artifact)
 		}
 	}
-	for _, ref := range refs {
+	for name, ref := range refs {
 		if err := d.releaseCatalog(ctx, namespace, ref, owner); err != nil {
-			return false, err
+			return err
 		}
-		complete, err := d.collectCatalog(ctx, types.NamespacedName{Namespace: namespace, Name: ref.Name})
-		if err != nil || !complete {
-			return false, err
+		if err := d.collectCatalog(ctx, types.NamespacedName{Namespace: namespace, Name: name}); err != nil {
+			return err
 		}
 	}
-	return true, nil
+	return nil
 }

@@ -18,7 +18,7 @@ func materializedPod(t *testing.T, c client.Client, request sdk.WorkloadRequest)
 	if observed.Startup != nil {
 		t.Fatal("startup was published before Pod materialization")
 	}
-	_, record, err := New(c).read(t.Context(), request.Key)
+	_, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}

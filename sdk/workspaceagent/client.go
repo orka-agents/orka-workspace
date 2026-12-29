@@ -2,6 +2,7 @@ package workspaceagent
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -18,6 +19,7 @@ import (
 
 const (
 	maxErrorBodyBytes = 1024
+	defaultTimeout    = 30 * time.Second
 	schemeHTTP        = "http"
 	schemeHTTPS       = "https"
 )
@@ -82,47 +84,20 @@ func (e *Error) Unwrap() error {
 
 // NewClient validates transport policy and constructs a workspace-agent client.
 func NewClient(config ClientConfig) (*Client, error) {
-	rawEndpoint := strings.TrimSpace(config.Endpoint)
-	parsed, err := url.Parse(rawEndpoint)
-	if err != nil || parsed.Scheme == "" || parsed.Hostname() == "" || strings.HasSuffix(parsed.Host, ":") {
-		return nil, &Error{Reason: ErrorReasonInvalidEndpoint, Message: "invalid workspace-agent endpoint"}
+	parsed, err := parseEndpoint(config.Endpoint, config.AllowInsecure)
+	if err != nil {
+		return nil, err
 	}
-	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return nil, &Error{
-			Reason:  ErrorReasonInvalidEndpoint,
-			Message: "workspace-agent endpoint must not contain userinfo, query, or fragment",
-		}
-	}
-	if parsed.Scheme != schemeHTTPS && parsed.Scheme != schemeHTTP {
-		return nil, &Error{Reason: ErrorReasonInvalidEndpoint, Message: "workspace-agent endpoint must use http or https"}
-	}
-	if port := parsed.Port(); port != "" {
-		number, err := strconv.Atoi(port)
-		if err != nil || number < 1 || number > 65535 {
-			return nil, &Error{Reason: ErrorReasonInvalidEndpoint, Message: "workspace-agent endpoint port must be between 1 and 65535"}
-		}
-	}
-	if parsed.Scheme != schemeHTTPS && !config.AllowInsecure {
-		return nil, &Error{Reason: ErrorReasonInvalidEndpoint, Message: "insecure workspace-agent transport is disabled"}
-	}
-
-	var httpClient *http.Client
-	if config.HTTPClient == nil {
-		httpClient = &http.Client{}
-	} else {
-		clone := *config.HTTPClient
-		httpClient = &clone
+	httpClient := &http.Client{}
+	if config.HTTPClient != nil {
+		*httpClient = *config.HTTPClient
 	}
 	transport, err := configureWorkspaceTransport(httpClient.Transport, parsed.Scheme, parsed.Hostname(), config.CAData)
 	if err != nil {
 		return nil, err
 	}
 	httpClient.Transport = transport
-	if config.Timeout > 0 {
-		httpClient.Timeout = config.Timeout
-	} else if httpClient.Timeout <= 0 {
-		httpClient.Timeout = 30 * time.Second
-	}
+	httpClient.Timeout = cmp.Or(max(config.Timeout, 0), max(httpClient.Timeout, 0), defaultTimeout)
 	httpClient.CheckRedirect = rejectWorkspaceAgentRedirect
 
 	return &Client{
@@ -133,219 +108,135 @@ func NewClient(config ClientConfig) (*Client, error) {
 	}, nil
 }
 
+func invalidEndpoint(message string) *Error {
+	return &Error{Reason: ErrorReasonInvalidEndpoint, Message: message}
+}
+
+func parseEndpoint(raw string, allowInsecure bool) (*url.URL, error) {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed.Scheme == "" || parsed.Hostname() == "" || strings.HasSuffix(parsed.Host, ":") {
+		return nil, invalidEndpoint("invalid workspace-agent endpoint")
+	}
+	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return nil, invalidEndpoint("workspace-agent endpoint must not contain userinfo, query, or fragment")
+	}
+	if parsed.Scheme != schemeHTTPS && parsed.Scheme != schemeHTTP {
+		return nil, invalidEndpoint("workspace-agent endpoint must use http or https")
+	}
+	if number, err := strconv.Atoi(cmp.Or(parsed.Port(), "443")); err != nil || number < 1 || number > 65535 {
+		return nil, invalidEndpoint("workspace-agent endpoint port must be between 1 and 65535")
+	}
+	if parsed.Scheme != schemeHTTPS && !allowInsecure {
+		return nil, invalidEndpoint("insecure workspace-agent transport is disabled")
+	}
+	return parsed, nil
+}
+
 // Health checks liveness and validates the protocol version.
 func (c *Client) Health(ctx context.Context) (*HealthResponse, error) {
-	var out HealthResponse
-	if err := c.do(ctx, http.MethodGet, HealthPath, nil, authNone, AttachmentCredentials{}, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return call(ctx, c, http.MethodGet, HealthPath, nil, anonymous{}, &HealthResponse{})
 }
 
 // Capabilities returns bounded workspace-agent capabilities.
 func (c *Client) Capabilities(ctx context.Context) (*CapabilitiesResponse, error) {
-	var out CapabilitiesResponse
-	if err := c.do(ctx, http.MethodGet, CapabilitiesPath, nil, authNone, AttachmentCredentials{}, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return call(ctx, c, http.MethodGet, CapabilitiesPath, nil, anonymous{}, &CapabilitiesResponse{})
 }
 
 // ActivateAttachment activates one epoch through the privileged control endpoint.
-func (c *Client) ActivateAttachment(
-	ctx context.Context,
-	request AttachmentControlRequest,
-) (*AttachmentControlResponse, error) {
+func (c *Client) ActivateAttachment(ctx context.Context, request AttachmentControlRequest) (*AttachmentControlResponse, error) {
 	request.Versioned = NewVersioned()
-	var out AttachmentControlResponse
-	if err := c.do(
-		ctx, http.MethodPut, AttachmentControlPath, request, authControl, AttachmentCredentials{}, &out,
-	); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return call(ctx, c, http.MethodPut, AttachmentControlPath, request, control{}, &AttachmentControlResponse{})
 }
 
 // RevokeAttachment clears epoch before cleanup or Task terminalization.
-func (c *Client) RevokeAttachment(
-	ctx context.Context,
-	workspaceUID string,
-	bindingGeneration string,
-	epoch int64,
-) (*AttachmentControlResponse, error) {
-	request := AttachmentRevocationRequest{
-		Versioned:         NewVersioned(),
-		WorkspaceUID:      workspaceUID,
-		BindingGeneration: bindingGeneration,
-	}
-	var out AttachmentControlResponse
-	path := AttachmentRevocationPath(strconv.FormatInt(epoch, 10))
-	if err := c.do(ctx, http.MethodDelete, path, request, authControl, AttachmentCredentials{}, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+func (c *Client) RevokeAttachment(ctx context.Context, workspaceUID, bindingGeneration string, epoch int64) (*AttachmentControlResponse, error) {
+	request := AttachmentRevocationRequest{Versioned: NewVersioned(), WorkspaceUID: workspaceUID, BindingGeneration: bindingGeneration}
+	return call(ctx, c, http.MethodDelete, AttachmentRevocationPath(strconv.FormatInt(epoch, 10)), request, control{}, &AttachmentControlResponse{})
 }
 
 // Exec starts or returns the existing state of an idempotent operation.
-func (c *Client) Exec(
-	ctx context.Context,
-	credentials AttachmentCredentials,
-	request ExecRequest,
-) (*ExecResponse, error) {
+func (c *Client) Exec(ctx context.Context, credentials AttachmentCredentials, request ExecRequest) (*ExecResponse, error) {
 	request.Versioned = NewVersioned()
-	var out ExecResponse
-	if err := c.do(ctx, http.MethodPost, ExecPath, request, authAttachment, credentials, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return call(ctx, c, http.MethodPost, ExecPath, request, credentials, &ExecResponse{})
 }
 
 // ExecStatus returns retained operation state/result.
-func (c *Client) ExecStatus(
-	ctx context.Context,
-	credentials AttachmentCredentials,
-	operationID string,
-) (*ExecResponse, error) {
-	var out ExecResponse
-	if err := c.do(ctx, http.MethodGet, ExecStatusPath(operationID), nil, authAttachment, credentials, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+func (c *Client) ExecStatus(ctx context.Context, credentials AttachmentCredentials, operationID string) (*ExecResponse, error) {
+	return call(ctx, c, http.MethodGet, ExecStatusPath(operationID), nil, credentials, &ExecResponse{})
 }
 
 // Cancel requests cancellation of a running operation.
-func (c *Client) Cancel(
-	ctx context.Context,
-	credentials AttachmentCredentials,
-	operationID string,
-) (*CancelResponse, error) {
-	var out CancelResponse
-	if err := c.do(
-		ctx, http.MethodPost, ExecCancelPath(operationID), NewVersioned(), authAttachment, credentials, &out,
-	); err != nil {
-		return nil, err
-	}
-	return &out, nil
+func (c *Client) Cancel(ctx context.Context, credentials AttachmentCredentials, operationID string) (*CancelResponse, error) {
+	return call(ctx, c, http.MethodPost, ExecCancelPath(operationID), NewVersioned(), credentials, &CancelResponse{})
 }
 
 // Upload writes files with path+digest idempotency.
-func (c *Client) Upload(
-	ctx context.Context,
-	credentials AttachmentCredentials,
-	request UploadRequest,
-) (*UploadResponse, error) {
+func (c *Client) Upload(ctx context.Context, credentials AttachmentCredentials, request UploadRequest) (*UploadResponse, error) {
 	request.Versioned = NewVersioned()
-	var out UploadResponse
-	if err := c.do(ctx, http.MethodPut, FilesPath, request, authAttachment, credentials, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return call(ctx, c, http.MethodPut, FilesPath, request, credentials, &UploadResponse{})
 }
 
 // Download reads selected workspace files.
-func (c *Client) Download(
-	ctx context.Context,
-	credentials AttachmentCredentials,
-	request DownloadRequest,
-) (*DownloadResponse, error) {
+func (c *Client) Download(ctx context.Context, credentials AttachmentCredentials, request DownloadRequest) (*DownloadResponse, error) {
 	request.Versioned = NewVersioned()
-	var out DownloadResponse
-	if err := c.do(ctx, http.MethodPost, FilesDownloadPath, request, authAttachment, credentials, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return call(ctx, c, http.MethodPost, FilesDownloadPath, request, credentials, &DownloadResponse{})
 }
 
 // Scrub runs privileged idempotent cleanup after attachment revocation.
 func (c *Client) Scrub(ctx context.Context, request ScrubRequest) (*ScrubResponse, error) {
 	request.Versioned = NewVersioned()
-	var out ScrubResponse
-	if err := c.do(ctx, http.MethodPost, ScrubPath, request, authControl, AttachmentCredentials{}, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return call(ctx, c, http.MethodPost, ScrubPath, request, control{}, &ScrubResponse{})
 }
 
 // Reset runs a privileged idempotent reset after attachment revocation.
 func (c *Client) Reset(ctx context.Context, request ResetRequest) (*ResetResponse, error) {
 	request.Versioned = NewVersioned()
-	var out ResetResponse
-	if err := c.do(ctx, http.MethodPost, ResetPath, request, authControl, AttachmentCredentials{}, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return call(ctx, c, http.MethodPost, ResetPath, request, control{}, &ResetResponse{})
 }
 
-func configureWorkspaceTransport(
-	roundTripper http.RoundTripper,
-	scheme string,
-	hostname string,
-	caData []byte,
-) (http.RoundTripper, error) {
+func configureWorkspaceTransport(roundTripper http.RoundTripper, scheme, hostname string, caData []byte) (http.RoundTripper, error) {
 	if roundTripper == nil {
 		roundTripper = http.DefaultTransport
 	}
 	transport, ok := roundTripper.(*http.Transport)
 	if !ok {
 		if scheme == schemeHTTPS || len(caData) > 0 {
-			return nil, &Error{
-				Reason:  ErrorReasonInvalidEndpoint,
-				Message: "custom HTTPS workspace-agent transport must use *http.Transport",
-			}
+			return nil, invalidEndpoint("custom HTTPS workspace-agent transport must use *http.Transport")
 		}
 		return roundTripper, nil
 	}
 	clone := transport.Clone()
-	hasCustomTLSDialer := clone.DialTLSContext != nil
-	hasLegacyTLSDialer := clone.DialTLS != nil //nolint:staticcheck // Reject deprecated override too.
-	if scheme == schemeHTTPS && (hasCustomTLSDialer || hasLegacyTLSDialer) {
-		return nil, &Error{
-			Reason:  ErrorReasonInvalidEndpoint,
-			Message: "custom TLS dialers are not allowed for workspace-agent transport",
-		}
-	}
 	if scheme != schemeHTTPS {
 		return clone, nil
 	}
-	tlsConfig := clone.TLSClientConfig
-	if tlsConfig == nil {
-		tlsConfig = &tls.Config{}
-	} else {
-		tlsConfig = tlsConfig.Clone()
+	if clone.DialTLSContext != nil || clone.DialTLS != nil { //nolint:staticcheck // Reject the deprecated override too.
+		return nil, invalidEndpoint("custom TLS dialers are not allowed for workspace-agent transport")
 	}
-	if tlsConfig.InsecureSkipVerify {
-		return nil, &Error{
-			Reason:  ErrorReasonInvalidEndpoint,
-			Message: "TLS verification cannot be disabled for workspace-agent transport",
-		}
+	if clone.TLSClientConfig == nil {
+		clone.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	}
-	if tlsConfig.ServerName != "" && !strings.EqualFold(tlsConfig.ServerName, hostname) {
-		return nil, &Error{
-			Reason:  ErrorReasonInvalidEndpoint,
-			Message: "workspace-agent TLS server name must match the endpoint host",
-		}
+	config := clone.TLSClientConfig
+	if config.InsecureSkipVerify {
+		return nil, invalidEndpoint("TLS verification cannot be disabled for workspace-agent transport")
 	}
-	tlsConfig.ServerName = hostname
-	if tlsConfig.MinVersion < tls.VersionTLS12 {
-		tlsConfig.MinVersion = tls.VersionTLS12
+	if config.ServerName != "" && !strings.EqualFold(config.ServerName, hostname) {
+		return nil, invalidEndpoint("workspace-agent TLS server name must match the endpoint host")
 	}
-	if len(caData) > 0 {
-		roots := tlsConfig.RootCAs
-		if roots == nil {
-			var err error
-			roots, err = x509.SystemCertPool()
-			if err != nil || roots == nil {
-				roots = x509.NewCertPool()
-			}
-		} else {
-			roots = roots.Clone()
-		}
-		if !roots.AppendCertsFromPEM(caData) {
-			return nil, &Error{Reason: ErrorReasonInvalidEndpoint, Message: "invalid workspace-agent CA data"}
-		}
-		tlsConfig.RootCAs = roots
+	config.ServerName = hostname
+	config.MinVersion = max(config.MinVersion, tls.VersionTLS12)
+	if len(caData) == 0 {
+		return clone, nil
 	}
-	clone.TLSClientConfig = tlsConfig
+	roots := x509.NewCertPool()
+	if config.RootCAs != nil {
+		roots = config.RootCAs.Clone()
+	} else if system, err := x509.SystemCertPool(); err == nil {
+		roots = system
+	}
+	if !roots.AppendCertsFromPEM(caData) {
+		return nil, invalidEndpoint("invalid workspace-agent CA data")
+	}
+	config.RootCAs = roots
 	return clone, nil
 }
 
@@ -353,139 +244,118 @@ func rejectWorkspaceAgentRedirect(_ *http.Request, _ []*http.Request) error {
 	return http.ErrUseLastResponse
 }
 
-type authMode int
+// authorization is how one request authenticates. It is a closed set:
+// anonymous, control, or AttachmentCredentials.
+//
+//sumtype:decl
+type authorization interface{ authorization() }
 
-const (
-	authNone authMode = iota
-	authControl
-	authAttachment
+type (
+	anonymous struct{}
+	control   struct{}
 )
 
-func (c *Client) do(
-	ctx context.Context,
-	method string,
-	path string,
-	body any,
-	mode authMode,
-	credentials AttachmentCredentials,
-	out any,
-) error {
-	var payload io.Reader
-	if body != nil {
-		data, err := json.Marshal(body)
-		if err != nil {
-			return &Error{Reason: ErrorReasonEncodeRequest, Message: "failed to encode workspace-agent request", Cause: err}
-		}
-		payload = bytes.NewReader(data)
-	}
+func (anonymous) authorization()             {}
+func (control) authorization()               {}
+func (AttachmentCredentials) authorization() {}
 
-	endpoint := *c.baseURL
-	// Routes already escape dynamic path segments. Keep that encoding and any
-	// escaped endpoint prefix instead of escaping percent signs a second time.
-	endpoint.RawPath = strings.TrimSuffix(c.baseURL.EscapedPath(), "/") + path
-	decodedPath, err := url.PathUnescape(endpoint.RawPath)
-	if err != nil {
-		return &Error{Reason: ErrorReasonCreateRequest, Message: "failed to create workspace-agent request", Cause: err}
-	}
-	endpoint.Path = decodedPath
-	req, err := http.NewRequestWithContext(ctx, method, endpoint.String(), payload)
-	if err != nil {
-		return &Error{Reason: ErrorReasonCreateRequest, Message: "failed to create workspace-agent request", Cause: err}
-	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if c.hostHeader != "" {
-		req.Host = c.hostHeader
-	}
-	switch mode {
-	case authControl:
+// authorize sets credential headers and returns the attachment bearer, which
+// must be redacted from any error.
+func (c *Client) authorize(header http.Header, auth authorization) (bearer string, err error) {
+	switch auth := auth.(type) {
+	case anonymous:
+	case control:
 		if c.controlAuth == "" {
-			return &Error{Reason: ErrorReasonCreateRequest, Message: "workspace-agent control credential is unavailable"}
+			return "", &Error{Reason: ErrorReasonCreateRequest, Message: "workspace-agent control credential is unavailable"}
 		}
-		req.Header.Set("Authorization", "Bearer "+c.controlAuth)
-	case authAttachment:
-		missingToken := strings.TrimSpace(credentials.Bearer) == ""
-		missingWorkspace := strings.TrimSpace(credentials.WorkspaceUID) == ""
-		if missingToken || missingWorkspace || credentials.Epoch <= 0 {
-			return &Error{Reason: ErrorReasonCreateRequest, Message: "workspace-agent attachment credentials are incomplete"}
+		header.Set("Authorization", "Bearer "+c.controlAuth)
+	case AttachmentCredentials:
+		if strings.TrimSpace(auth.Bearer) == "" || strings.TrimSpace(auth.WorkspaceUID) == "" || auth.Epoch <= 0 {
+			return "", &Error{Reason: ErrorReasonCreateRequest, Message: "workspace-agent attachment credentials are incomplete"}
 		}
-		req.Header.Set("Authorization", "Bearer "+credentials.Bearer)
-		req.Header.Set(WorkspaceUIDHeader, credentials.WorkspaceUID)
-		req.Header.Set(AttachmentEpochHeader, strconv.FormatInt(credentials.Epoch, 10))
+		header.Set("Authorization", "Bearer "+auth.Bearer)
+		header.Set(WorkspaceUIDHeader, auth.WorkspaceUID)
+		header.Set(AttachmentEpochHeader, strconv.FormatInt(auth.Epoch, 10))
+		return auth.Bearer, nil
 	}
+	return "", nil
+}
 
+// versioned is any response body, all of which embed Versioned.
+type versioned interface{ version() string }
+
+func (v Versioned) version() string { return v.ProtocolVersion }
+
+const maxResponseBytes = 256 << 20
+
+// call performs one request and decodes its versioned response into out.
+func call[T versioned](ctx context.Context, c *Client, method, path string, body any, auth authorization, out T) (T, error) {
+	var none T
+	req, err := c.newRequest(ctx, method, path, body)
+	if err != nil {
+		return none, err
+	}
+	bearer, err := c.authorize(req.Header, auth)
+	if err != nil {
+		return none, err
+	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return &Error{
-			Reason:    ErrorReasonRequestFailed,
-			Message:   "workspace-agent request failed",
-			Retryable: true,
-			Cause:     sanitizeTransportError(err),
-		}
+		// The transport error can carry the endpoint and headers.
+		return none, &Error{Reason: ErrorReasonRequestFailed, Message: "workspace-agent request failed", Retryable: true, Cause: errors.New("transport error")}
 	}
-	defer resp.Body.Close() //nolint:errcheck
+	defer resp.Body.Close() //nolint:errcheck // The response was already read or rejected.
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		message := readErrorMessage(resp.Body)
-		message = redactSensitive(message, c.controlAuth, credentials.Bearer)
-		if message == "" {
-			message = http.StatusText(resp.StatusCode)
-		}
-		return &Error{
+		message := cmp.Or(redactSensitive(readErrorMessage(resp.Body), c.controlAuth, bearer), http.StatusText(resp.StatusCode))
+		return none, &Error{
 			Reason:     ErrorReasonStatus,
 			Message:    fmt.Sprintf("workspace-agent returned status %d: %s", resp.StatusCode, message),
 			StatusCode: resp.StatusCode,
 			Retryable:  resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError,
 		}
 	}
-	if out == nil {
-		return nil
-	}
 	if resp.StatusCode == http.StatusNoContent {
-		return &Error{
-			Reason:     ErrorReasonDecodeResponse,
-			Message:    "workspace-agent response body is required",
-			StatusCode: resp.StatusCode,
+		return none, &Error{Reason: ErrorReasonDecodeResponse, Message: "workspace-agent response body is required", StatusCode: resp.StatusCode}
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes)).Decode(out); err != nil {
+		return none, &Error{
+			Reason: ErrorReasonDecodeResponse, Message: "failed to decode workspace-agent response",
+			Retryable: errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF), Cause: err,
 		}
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 256<<20)).Decode(out); err != nil {
-		return &Error{
-			Reason:    ErrorReasonDecodeResponse,
-			Message:   "failed to decode workspace-agent response",
-			Retryable: errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF),
-			Cause:     err,
-		}
+	if out.version() != ProtocolVersion {
+		return none, &Error{Reason: ErrorReasonVersion, Message: "workspace-agent response protocol version is incompatible"}
 	}
-	version, ok := protocolVersionOf(out)
-	if !ok || version != ProtocolVersion {
-		return &Error{Reason: ErrorReasonVersion, Message: "workspace-agent response protocol version is incompatible"}
-	}
-	return nil
+	return out, nil
 }
 
-func protocolVersionOf(value any) (string, bool) {
-	switch typed := value.(type) {
-	case *HealthResponse:
-		return typed.ProtocolVersion, true
-	case *CapabilitiesResponse:
-		return typed.ProtocolVersion, true
-	case *AttachmentControlResponse:
-		return typed.ProtocolVersion, true
-	case *ExecResponse:
-		return typed.ProtocolVersion, true
-	case *CancelResponse:
-		return typed.ProtocolVersion, true
-	case *UploadResponse:
-		return typed.ProtocolVersion, true
-	case *DownloadResponse:
-		return typed.ProtocolVersion, true
-	case *ScrubResponse:
-		return typed.ProtocolVersion, true
-	case *ResetResponse:
-		return typed.ProtocolVersion, true
-	default:
-		return "", false
+func (c *Client) newRequest(ctx context.Context, method, path string, body any) (*http.Request, error) {
+	var payload io.Reader
+	if body != nil {
+		data, err := json.Marshal(body)
+		if err != nil {
+			return nil, &Error{Reason: ErrorReasonEncodeRequest, Message: "failed to encode workspace-agent request", Cause: err}
+		}
+		payload = bytes.NewReader(data)
 	}
+	endpoint := *c.baseURL
+	// Routes already escape dynamic path segments. Keep that encoding and any
+	// escaped endpoint prefix instead of escaping percent signs a second time.
+	endpoint.RawPath = strings.TrimSuffix(c.baseURL.EscapedPath(), "/") + path
+	decoded, err := url.PathUnescape(endpoint.RawPath)
+	if err != nil {
+		return nil, &Error{Reason: ErrorReasonCreateRequest, Message: "failed to create workspace-agent request", Cause: err}
+	}
+	endpoint.Path = decoded
+	req, err := http.NewRequestWithContext(ctx, method, endpoint.String(), payload)
+	if err != nil {
+		return nil, &Error{Reason: ErrorReasonCreateRequest, Message: "failed to create workspace-agent request", Cause: err}
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Host = cmp.Or(c.hostHeader, req.Host)
+	return req, nil
 }
 
 func redactSensitive(message string, values ...string) string {
@@ -504,14 +374,4 @@ func readErrorMessage(body io.Reader) string {
 		return ""
 	}
 	return strings.TrimSpace(string(data))
-}
-
-func sanitizeTransportError(err error) error {
-	if err == nil {
-		return nil
-	}
-	if _, ok := errors.AsType[*url.Error](err); ok {
-		return errors.New("transport error")
-	}
-	return errors.New("transport error")
 }

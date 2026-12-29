@@ -317,7 +317,7 @@ type simulatedLifecycle struct{ *Lifecycle }
 
 func (d *simulatedLifecycle) tick(ctx context.Context, observed workspaceprovider.AllocationObservation, err error) (workspaceprovider.AllocationObservation, error) {
 	if err == nil {
-		err = nativeTick(ctx, d.client)
+		err = nativeTick(ctx, d.Client)
 	}
 	return observed, err
 }
@@ -386,7 +386,7 @@ func TestUpstreamTemplateReferenceHashPreservesExactOwnership(t *testing.T) {
 		t.Run(mutation, func(t *testing.T) {
 			c, request := fixture(t, false)
 			ready(t, c, request) // nativeTick adds the pinned upstream hash.
-			_, record, err := New(c).read(t.Context(), request.Key)
+			_, record, err := New(c).Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -422,7 +422,7 @@ func TestForeignNativeIdentityAndPodMutation(t *testing.T) {
 		t.Run(mutation, func(t *testing.T) {
 			c, request := fixture(t, true)
 			observed := ready(t, c, request)
-			_, record, err := New(c).read(t.Context(), request.Key)
+			_, record, err := New(c).Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -478,7 +478,7 @@ func TestForeignNativeIdentityAndPodMutation(t *testing.T) {
 func TestMissingJournalAndMarkerFailClosed(t *testing.T) {
 	c, request := fixture(t, false)
 	ready(t, c, request)
-	cm, _, err := New(c).read(t.Context(), request.Key)
+	cm, _, err := New(c).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -493,7 +493,7 @@ func TestMissingJournalAndMarkerFailClosed(t *testing.T) {
 	if _, err := New(c).EnsureAllocation(t.Context(), request); err == nil {
 		t.Fatal("missing required journal was reconstructed")
 	}
-	if err := New(c).proveNoAllocation(t.Context(), request.Key); err == nil {
+	if err := New(c).ProveNoAllocation(t.Context(), request.Key); err == nil {
 		t.Fatal("missing journal was treated as clean deletion")
 	}
 }

@@ -72,7 +72,7 @@ func TestDefinitiveNativeCreateRejectionCanRetry(t *testing.T) {
 				if _, err := New(faulty).EnsureAllocation(t.Context(), request); err == nil || !faulty.rejected {
 					t.Fatalf("creation was not rejected: %v", err)
 				}
-				_, record, err := New(c).read(t.Context(), request.Key)
+				_, record, err := New(c).Read(t.Context(), request.Key)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -96,7 +96,7 @@ func TestAmbiguousNativeCreateCannotRecreateOrProveTermination(t *testing.T) {
 			if _, err := New(faulty).EnsureAllocation(t.Context(), request); err == nil {
 				t.Fatal("expected an unknown creation outcome")
 			}
-			_, record, err := New(c).read(t.Context(), request.Key)
+			_, record, err := New(c).Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -149,7 +149,7 @@ func completeSuspensionCondition(t *testing.T, c client.Client, record *journalR
 func TestStopExactPodAfterOwnershipMetadataLossWaitsForAbsence(t *testing.T) {
 	c, request := fixture(t, true)
 	first := ready(t, c, request)
-	_, record, err := New(c).read(t.Context(), request.Key)
+	_, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,7 +257,7 @@ func TestPendingSuspensionCanEscalateToDeleteWithoutRetainedClaim(t *testing.T) 
 func TestOwnerMetadataLossDoesNotAuthorizeAnotherOwnedPod(t *testing.T) {
 	c, request := fixture(t, false)
 	first := ready(t, c, request)
-	_, record, err := New(c).read(t.Context(), request.Key)
+	_, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,5 +282,53 @@ func TestOwnerMetadataLossDoesNotAuthorizeAnotherOwnedPod(t *testing.T) {
 	sb, err := New(c).sandbox(t.Context(), record)
 	if err != nil || sb.Spec.OperatingMode != sandboxv1beta1.SandboxOperatingModeRunning {
 		t.Fatalf("foreign process caused a native stop: %v", err)
+	}
+}
+
+// A lost anchor response is recovered only from an anchor bound to this exact
+// journal: a recorded UID later authorizes its deletion.
+func TestRecoveredAnchorRequiresImmutableJournalBinding(t *testing.T) {
+	for name, corrupt := range map[string]func(*corev1.ConfigMap){
+		"other journal": func(cm *corev1.ConfigMap) { cm.Data["journalUID"] = "other" },
+		"mutable":       func(cm *corev1.ConfigMap) { cm.Immutable = nil },
+	} {
+		for _, operation := range []string{"ensure", "stop"} {
+			t.Run(name+"/"+operation, func(t *testing.T) {
+				c, request := fixture(t, false)
+				first := ready(t, c, request)
+				d := New(c)
+				cm, record, err := d.Read(t.Context(), request.Key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				anchor := &corev1.ConfigMap{}
+				if err := c.Get(t.Context(), record.key(record.Anchor.Name), anchor); err != nil {
+					t.Fatal(err)
+				}
+				if err := c.Delete(t.Context(), anchor); err != nil {
+					t.Fatal(err)
+				}
+				anchor.UID, anchor.ResourceVersion = "", ""
+				corrupt(anchor)
+				if err := c.Create(t.Context(), anchor); err != nil {
+					t.Fatal(err)
+				}
+				record.Anchor.UID, record.Anchor.CreateIssued = "", true
+				if err := d.Save(t.Context(), cm, record); err != nil {
+					t.Fatal(err)
+				}
+				if operation == "stop" {
+					_, err = New(c).StopInstance(t.Context(), request.Key, first.Identity)
+				} else {
+					_, err = New(c).EnsureAllocation(t.Context(), request)
+				}
+				if !errors.Is(err, workspaceprovider.ErrStaleIdentity) {
+					t.Fatalf("foreign anchor accepted: %v", err)
+				}
+				if _, record, err = New(c).Read(t.Context(), request.Key); err != nil || record.Anchor.UID != "" {
+					t.Fatalf("foreign anchor UID was recorded: %q, %v", record.Anchor.UID, err)
+				}
+			})
+		}
 	}
 }

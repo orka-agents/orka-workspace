@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	workspacev1alpha1 "github.com/orka-agents/orka-workspace/api/v1alpha1"
@@ -46,7 +47,7 @@ func TestColdResumeRejectsLostStorageAndLivePod(t *testing.T) {
 			first := ready(t, c, request)
 			retired := suspended(t, c, request, first)
 			next := continuation(request, retired)
-			_, record, err := New(c).read(t.Context(), request.Key)
+			_, record, err := New(c).Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -93,7 +94,7 @@ func TestColdResumeRejectsLostStorageAndLivePod(t *testing.T) {
 			if _, err := New(c).EnsureAllocation(t.Context(), next); err == nil {
 				t.Fatal("unsafe cold resume was accepted")
 			}
-			_, after, err := New(c).read(t.Context(), request.Key)
+			_, after, err := New(c).Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -133,7 +134,7 @@ func TestResumeCannotRestartAfterConcurrentStop(t *testing.T) {
 	}
 	race := &resumeRaceClient{Client: c}
 	race.duringTemplateUpdate = func() error {
-		_, record, err := New(c).read(t.Context(), request.Key)
+		_, record, err := New(c).Read(t.Context(), request.Key)
 		if err != nil {
 			return err
 		}
@@ -154,7 +155,7 @@ func TestResumeCannotRestartAfterConcurrentStop(t *testing.T) {
 	if !race.done {
 		t.Fatal("race hook never ran")
 	}
-	_, record, err := New(c).read(t.Context(), request.Key)
+	_, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +192,7 @@ func TestDeleteBeforeReadinessStillWaitsForBackingPV(t *testing.T) {
 	if observed.State == workspaceprovider.AllocationDeleted {
 		t.Fatal("deletion completed before downstream native cleanup")
 	}
-	_, record, err := New(c).read(t.Context(), request.Key)
+	_, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -259,4 +260,25 @@ func TestReplacementAfterStopBeforeNativeMaterialization(t *testing.T) {
 		}
 	}
 	t.Fatal("replacement never became ready")
+}
+
+func TestSuccessorRequiresRetainedDataProof(t *testing.T) {
+	c, request := fixture(t, true)
+	stopped := suspended(t, c, request, ready(t, c, request))
+	d := New(c)
+	cm, record, err := d.Read(t.Context(), request.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record.Observation.RetainedData, stopped.RetainedData = nil, nil
+	if err := d.Save(t.Context(), cm, record); err != nil {
+		t.Fatal(err)
+	}
+	next := continuation(request, stopped)
+	if err := admit(t, c)(t.Context(), next); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(c).EnsureAllocation(t.Context(), next); err == nil || !strings.Contains(err.Error(), "verified retained data") {
+		t.Fatalf("successor started without retained data proof: %v", err)
+	}
 }

@@ -23,7 +23,7 @@ func TestPrivateWorkerIsConfinedBeforeNativeResumeIncludingLostResponse(t *testi
 			c, native, request := fixture(t, true)
 			checked := 0
 			native.beforeResume = func(ctx context.Context, _ *pb.Actor) error {
-				_, record, err := driver(c, native).read(ctx, request.Key)
+				cm, record, err := driver(c, native).Read(ctx, request.Key)
 				if err != nil {
 					return err
 				}
@@ -37,7 +37,7 @@ func TestPrivateWorkerIsConfinedBeforeNativeResumeIncludingLostResponse(t *testi
 				if replicas, found := pool.Object["spec"].(map[string]any)["replicas"]; !found || fmt.Sprint(replicas) != "1" {
 					return fmt.Errorf("private native pool is not single-replica")
 				}
-				if err := driver(c, native).verifyInfrastructureReadOnly(ctx, record); err != nil {
+				if err := driver(c, native).verifyInfrastructure(ctx, cm, record); err != nil {
 					return err
 				}
 				if err := driver(c, native).bindWorker(ctx, record); err != nil {
@@ -78,7 +78,7 @@ func TestColdResumeRejectsChangedSourceWorkerSpecification(t *testing.T) {
 			c, native, request := fixture(t, true)
 			first := ready(t, c, native, request)
 			stopped := retired(t, c, native, request, first.Identity, true)
-			_, record, err := driver(c, native).read(t.Context(), request.Key)
+			_, record, err := driver(c, native).Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -123,7 +123,7 @@ func TestColdResumeRejectsChangedSourceWorkerSpecification(t *testing.T) {
 func TestRuntimePoolRestoreAllowsOnlyGeneratedLabelRotation(t *testing.T) {
 	c, native, request := fixture(t, true)
 	ready(t, c, native, request)
-	_, record, err := driver(c, native).read(t.Context(), request.Key)
+	_, record, err := driver(c, native).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +152,7 @@ func TestWorkerReplacementBetweenFenceAndResumeRejectsStartupButCanRetire(t *tes
 			var original workerFence
 			var replacementKey client.ObjectKey
 			native.beforeResume = func(ctx context.Context, _ *pb.Actor) error {
-				_, record, err := driver(c, native).read(ctx, request.Key)
+				_, record, err := driver(c, native).Read(ctx, request.Key)
 				if err != nil {
 					return err
 				}
@@ -185,7 +185,7 @@ func TestWorkerReplacementBetweenFenceAndResumeRejectsStartupButCanRetire(t *tes
 			if _, err := driver(c, native).EnsureAllocation(t.Context(), request); err == nil {
 				t.Fatalf("replacement was accepted for startup: %v", err)
 			}
-			_, record, err := driver(c, native).read(t.Context(), request.Key)
+			_, record, err := driver(c, native).Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -211,7 +211,7 @@ func TestWorkerReplacementBetweenFenceAndResumeRejectsStartupButCanRetire(t *tes
 				return
 			}
 			retired(t, c, native, request, record.Observation.Identity, false)
-			_, final, err := driver(c, native).read(t.Context(), request.Key)
+			_, final, err := driver(c, native).Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -251,7 +251,7 @@ func TestLostPrivatePoolCreateRecoversBeforeNativeEffects(t *testing.T) {
 func TestPrivatePoolFinalizerBlocksTerminalObservation(t *testing.T) {
 	c, native, request := fixture(t, false)
 	first := ready(t, c, native, request)
-	_, record, err := driver(c, native).read(t.Context(), request.Key)
+	_, record, err := driver(c, native).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,0 +1,81 @@
+# Lint gate for hand-written Go, tuned for code that agents and people change
+# together: a rule here replaces a review comment. Fix the code rather than
+# raising a limit; a suppression must name its linter and say why.
+version: "2"
+
+linters:
+  default: none
+  enable:
+    # Correctness
+    - errcheck
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+    - bodyclose
+    - errorlint
+    - nilerr
+    - nilnesserr
+    - wastedassign
+    - makezero
+    # Strict types and closed unions
+    - exhaustive # every enum switch names each value or has a default
+    - gochecksumtype # every //sumtype:decl switch covers each variant
+    - forcetypeassert # no unchecked type assertions
+    - unconvert
+    - unparam
+    # Simplicity
+    - cyclop
+    - gocognit
+    - nestif
+    - dupl
+    - modernize
+    - intrange
+    - usestdlibvars
+    - predeclared
+    # Honest suppressions
+    - nolintlint
+  settings:
+    errcheck:
+      check-type-assertions: true
+    errorlint:
+      errorf: false # "was not rejected: <nil>" must not wrap
+    exhaustive:
+      default-signifies-exhaustive: true
+    gochecksumtype:
+      default-signifies-exhaustive: false
+    cyclop:
+      max-complexity: 26
+    gocognit:
+      min-complexity: 40
+    nestif:
+      min-complexity: 6
+    dupl:
+      threshold: 150
+    modernize:
+      disable:
+        - omitzero # would change persisted and wire JSON
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+    staticcheck:
+      checks:
+        - all
+        - -ST1000 # package comments
+        - -ST1003 # initialism spelling; API names are frozen
+        - -ST1005 # messages name products such as Sandbox
+        - -ST1016 # receiver names
+        - -ST1020
+        - -ST1021
+        - -ST1022
+        - -QF1001 # De Morgan rewrites do not make fences clearer
+        - -QF1008 # an explicit embedded name marks the shared record
+  exclusions:
+    generated: strict
+    rules:
+      - path: _test\.go|/kittest/
+        linters: [cyclop, dupl, errcheck, forcetypeassert, gocognit, nestif, unparam, nilerr, gochecksumtype, staticcheck, errorlint, modernize]
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

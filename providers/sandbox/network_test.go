@@ -231,7 +231,7 @@ func TestNetworkPolicyRequiredBeforeNativeAllocation(t *testing.T) {
 			if observed, err := New(c).EnsureAllocation(t.Context(), request); err == nil || observed.Startup != nil {
 				t.Fatalf("unsafe allocation accepted: %+v, %v", observed, err)
 			}
-			if _, _, err := New(c).read(t.Context(), request.Key); !errors.Is(err, workspaceprovider.ErrNotFound) {
+			if _, _, err := New(c).Read(t.Context(), request.Key); !errors.Is(err, workspaceprovider.ErrNotFound) {
 				t.Fatalf("network failure created allocation intent: %v", err)
 			}
 			claims := &extv1beta1.SandboxClaimList{}
@@ -459,7 +459,7 @@ func TestColdResumeRequiresAppliedNetworkBeforeNativeResume(t *testing.T) {
 	if _, err := New(c).EnsureAllocation(t.Context(), next); err == nil {
 		t.Fatal("cold resume started without admitted network isolation")
 	}
-	_, record, err := New(c).read(t.Context(), request.Key)
+	_, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}

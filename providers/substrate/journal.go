@@ -1,28 +1,21 @@
 // Copyright (c) 2026. MIT License - see LICENSE file for details.
+
+// Package substrate runs admitted workloads as Agent Substrate Actors.
 package substrate
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
-	"slices"
-	"strconv"
 	"strings"
 
 	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
-	profile "github.com/orka-agents/orka-workspace/providers/substrate/api/v1alpha1"
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
 	pb "github.com/orka-agents/orka-workspace/providers/substrate/nativepb"
 	sdk "github.com/orka-agents/orka-workspace/sdk"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -34,26 +27,40 @@ const (
 	// legacyJournalVersion journals were written for Agent Substrate v0.1.0.
 	// Upstream cannot upgrade that installation in place, so they are never
 	// adopted; operators retire them before reinstalling the backend.
-	legacyJournalVersion      = "substrate.workspace.journal.v1"
-	journalDataKey            = "record.json"
-	MaxJournalBytes           = 256 << 10
-	ownershipLabel            = "substrate.workspace.orka.ai/workspace-uid"
-	providerLabel             = "substrate.workspace.orka.ai/provider-uid"
-	journalRequiredAnnotation = ControllerName + "/journal-required"
-	workerPoolLabel           = "ate.dev/worker-pool"
-	workerAllocationLabel     = "substrate.workspace.orka.ai/allocation-id"
-	workerInstanceLabel       = "substrate.workspace.orka.ai/instance-id"
+	legacyJournalVersion  = "substrate.workspace.journal.v1"
+	ownershipLabel        = "substrate.workspace.orka.ai/workspace-uid"
+	providerLabel         = "substrate.workspace.orka.ai/provider-uid"
+	workerPoolLabel       = "ate.dev/worker-pool"
+	workerAllocationLabel = "substrate.workspace.orka.ai/allocation-id"
+	workerInstanceLabel   = "substrate.workspace.orka.ai/instance-id"
 )
 
+// nativeReference is the journaled identity of one native object.
 type nativeReference struct {
 	Name         string `json:"name"`
 	UID          string `json:"uid,omitempty"`
 	Digest       string `json:"digest,omitempty"`
 	CreateIssued bool   `json:"createIssued,omitempty"`
 }
+
+// admits reports a native lifetime this reference is bound to, or may bind.
+func (r nativeReference) admits(uid string) bool {
+	return uid != "" && (r.UID == "" || r.UID == uid)
+}
+
+// placement names one worker Pod lifetime in its pool.
+type placement struct {
+	Name, Namespace, Pool, Pod, PodUID string
+}
+
+func (p placement) key() types.NamespacedName {
+	return types.NamespacedName{Namespace: p.Namespace, Name: p.Pod}
+}
+
 type workerFence struct {
-	Name, UID, Namespace, Pool, Pod, PodUID string
-	AllocationID, InstanceID                string
+	placement
+	UID                      string
+	AllocationID, InstanceID string
 	// Epoch is the worker process epoch registered before Resume. A restarted
 	// worker process registers a higher epoch and loses its sandboxes.
 	Epoch int64 `json:",omitempty"`
@@ -72,6 +79,7 @@ type checkpointIntent struct {
 	SourceSnapshotDigest string          `json:"sourceSnapshotDigest,omitempty"`
 	Tag                  nativeReference `json:"tag"`
 }
+
 type checkpointRecord struct {
 	Tag        nativeReference `json:"tag"`
 	Atespace   string          `json:"atespace"`
@@ -91,20 +99,18 @@ type catalogReference struct {
 	UID    string `json:"uid"`
 	Digest string `json:"digest"`
 }
+
 type journalRecord struct {
-	Version             string                    `json:"version"`
-	Request             sdk.WorkloadRequest       `json:"request"`
-	Observation         sdk.AllocationObservation `json:"observation"`
-	Operation           string                    `json:"operation"`
-	Atespace            string                    `json:"atespace"`
-	SuspendEnabled      bool                      `json:"suspendEnabled"`
-	MaxSuspended        *int32                    `json:"maxSuspended,omitempty"`
-	Placement           api.PodReference          `json:"placement"`
-	SourceSelector      map[string]string         `json:"sourceSelector"`
-	RuntimePool         nativeReference           `json:"runtimePool"`
-	RuntimePoolSpec     json.RawMessage           `json:"runtimePoolSpec"`
-	RuntimePoolLabels   map[string]string         `json:"runtimePoolLabels"`
-	RuntimePoolDeleting bool                      `json:"runtimePoolDeleting,omitempty"`
+	kit.Record
+	Atespace            string            `json:"atespace"`
+	SuspendEnabled      bool              `json:"suspendEnabled"`
+	MaxSuspended        *int32            `json:"maxSuspended,omitempty"`
+	Placement           api.PodReference  `json:"placement"`
+	SourceSelector      map[string]string `json:"sourceSelector"`
+	RuntimePool         nativeReference   `json:"runtimePool"`
+	RuntimePoolSpec     json.RawMessage   `json:"runtimePoolSpec"`
+	RuntimePoolLabels   map[string]string `json:"runtimePoolLabels"`
+	RuntimePoolDeleting bool              `json:"runtimePoolDeleting,omitempty"`
 	// SpareWorker records a selected pre-created spare WorkerPool. When set,
 	// RuntimePool names the spare and its birth labels are the worker labels.
 	SpareWorker *spareClaim `json:"spareWorker,omitempty"`
@@ -123,7 +129,6 @@ type journalRecord struct {
 	BootRequested       bool              `json:"bootRequested,omitempty"`
 	Worker              *workerFence      `json:"worker,omitempty"`
 	RetirementWorkers   []workerFence     `json:"retirementWorkers,omitempty"`
-	WorkerRetiring      bool              `json:"workerRetiring,omitempty"`
 	WorkloadAbsent      bool              `json:"workloadAbsent,omitempty"`
 	ChallengeSHA256     string            `json:"challengeSHA256,omitempty"`
 	ChallengeVersion    int64             `json:"challengeVersion,omitempty"`
@@ -149,136 +154,57 @@ type journalRecord struct {
 	// Timing holds this sequence's lifecycle milestones for latency logs.
 	// It is diagnostic only and never gates a lifecycle decision.
 	Timing lifecycleTiming `json:"timing,omitzero"`
-	// Failure records an exact-instance loss. The instance never restarts;
-	// Core authorizes its cleanup, and retained checkpoints stay recoverable.
-	Failure string `json:"failure,omitempty"`
 	// SuspendedReservation marks a successor that still holds its suspended
 	// predecessor's retention slot until it first reaches Ready.
-	SuspendedReservation bool                                  `json:"suspendedReservation,omitempty"`
-	DeletionPolicy       *api.ExecutionWorkspaceDeletionPolicy `json:"deletionPolicy,omitempty"`
+	SuspendedReservation bool `json:"suspendedReservation,omitempty"`
 }
 
-// Lifecycle owns native resources; it never holds ACP credentials. Client must
-// bypass the manager cache for marker/journal/Pod identity and lost-response CAS.
-type Lifecycle struct {
-	client          client.Client
-	control         pb.ControlClient
-	config          Config
-	challengeClient challengeGetter
-	// router reads the router challenge when challengeClient is unset. New
-	// creates it, so the driver's reads, and copies of the driver, share one
-	// connection.
-	router *routerChallengeGetter
-	// wait, set only by a workspace reconcile pass, learns the worker pool
-	// that pass waits on, so a watch event on it wakes the workspace
-	// (worker_wakes.go).
-	wait *workerWait
-}
+type store = kit.Journal[journalRecord, *journalRecord]
 
-var _ sdk.Lifecycle = (*Lifecycle)(nil)
-var _ sdk.SuspensionController = (*Lifecycle)(nil)
-
-func New(c client.Client, control pb.ControlClient, config Config) *Lifecycle {
-	return &Lifecycle{client: c, control: control, config: config}
-}
-
-// routerChallenges returns this driver's router challenge reader. A driver
-// not made by New reads through a getter of its own for each call.
-func (d *Lifecycle) routerChallenges() *routerChallengeGetter {
-	if d.router == nil {
-		return &routerChallengeGetter{config: d.config}
-	}
-	return d.router
-}
-
-// release closes the idle router connection this driver's challenge reads
-// kept open. The driver stays usable; a later read dials again.
-func (d *Lifecycle) release() {
-	if d.router != nil {
-		d.router.closeIdle()
-	}
-}
-
-func digest(data []byte) string {
-	sum := sha256.Sum256(data)
-	return "sha256:" + hex.EncodeToString(sum[:])
-}
-func randomName(prefix string) (string, error) {
-	var nonce [16]byte
-	if _, err := rand.Read(nonce[:]); err != nil {
-		return "", err
-	}
-	return prefix + hex.EncodeToString(nonce[:]), nil
-}
-func journalKey(key sdk.AllocationKey) types.NamespacedName {
-	sum := sha256.Sum256([]byte(key.Namespace + "\x00" + key.Name + "\x00" + string(key.WorkspaceUID) + "\x00" + string(key.ProviderUID)))
-	return types.NamespacedName{Namespace: key.Namespace, Name: "substrate-workspace-" + hex.EncodeToString(sum[:20])}
-}
-func historyKey(key sdk.AllocationKey, sequence int64) types.NamespacedName {
-	return types.NamespacedName{Namespace: key.Namespace, Name: historyName(journalKey(key).Name, sequence)}
-}
-func historyName(journal string, sequence int64) string {
-	sum := sha256.Sum256([]byte(journal + "\x00" + strconv.FormatInt(sequence, 10)))
-	return "substrate-history-" + hex.EncodeToString(sum[:20])
-}
-func workspaceOwner(key sdk.AllocationKey) metav1.OwnerReference {
-	return metav1.OwnerReference{APIVersion: api.GroupVersion.String(), Kind: "ExecutionWorkspace", Name: key.Name, UID: key.WorkspaceUID}
-}
-func labels(record *journalRecord) map[string]string {
-	return map[string]string{ownershipLabel: string(record.Request.Key.WorkspaceUID), providerLabel: string(record.Request.Key.ProviderUID)}
-}
-func (d *Lifecycle) read(ctx context.Context, key sdk.AllocationKey) (*corev1.ConfigMap, *journalRecord, error) {
-	return d.readAt(ctx, key, journalKey(key))
-}
-func (d *Lifecycle) readAt(ctx context.Context, key sdk.AllocationKey, name types.NamespacedName) (*corev1.ConfigMap, *journalRecord, error) {
-	return d.readAtChecked(ctx, key, name, validateJournalRecord)
-}
-
-// readForEgressRevocation reads a journal whose structure and identity are
-// exact but whose admitted request may no longer validate, for example after
-// a header became reserved. Only egress revocation may act on such a record.
-func (d *Lifecycle) readForEgressRevocation(ctx context.Context, key sdk.AllocationKey) (*corev1.ConfigMap, *journalRecord, error) {
-	return d.readAtChecked(ctx, key, journalKey(key), validateJournalStructure)
-}
-
-func (d *Lifecycle) readAtChecked(ctx context.Context, key sdk.AllocationKey, name types.NamespacedName, validate func(*journalRecord) error) (*corev1.ConfigMap, *journalRecord, error) {
-	if err := key.Validate(); err != nil {
-		return nil, nil, err
-	}
-	cm := &corev1.ConfigMap{}
-	if err := d.client.Get(ctx, name, cm); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil, nil, sdk.ErrNotFound
+var format = kit.Format[journalRecord, *journalRecord]{
+	Controller: ControllerName,
+	Name:       "substrate",
+	Version:    journalVersion,
+	Identity: func(key sdk.AllocationKey) string {
+		return key.Namespace + "\x00" + key.Name + "\x00" + string(key.WorkspaceUID) + "\x00" + string(key.ProviderUID)
+	},
+	Labels:   labels,
+	Selector: selector,
+	Marker:   func(cm *corev1.ConfigMap, _ *journalRecord) string { return kit.UIDMarker(cm) },
+	Issued:   func(record *journalRecord) bool { return record.Template.CreateIssued || record.Actor.CreateIssued },
+	Validate: validateJournalRecord,
+	Refuse: func(version string) error {
+		if version == legacyJournalVersion {
+			return errLegacyNativeState
 		}
-		return nil, nil, err
-	}
-	raw := cm.Data[journalDataKey]
-	if len(raw) == 0 || len(raw) > MaxJournalBytes {
-		return nil, nil, fmt.Errorf("native journal size is invalid")
-	}
-	var header struct {
-		Version string `json:"version"`
-	}
-	if err := json.Unmarshal([]byte(raw), &header); err != nil {
-		return nil, nil, fmt.Errorf("native journal is unreadable")
-	}
-	if header.Version == legacyJournalVersion {
-		return nil, nil, errLegacyNativeState
-	}
-	record := &journalRecord{}
-	if err := json.Unmarshal([]byte(raw), record); err != nil {
-		return nil, nil, fmt.Errorf("native journal is unreadable")
-	}
-	if record.Version != journalVersion || record.Request.Key != key || record.Observation.Key != key || record.Observation.Sequence != record.Request.Sequence || record.Observation.Identity.RequestRevision != record.Request.Revision || !record.Observation.Identity.Valid() || !reflect.DeepEqual(cm.Labels, labels(record)) || !reflect.DeepEqual(cm.OwnerReferences, []metav1.OwnerReference{workspaceOwner(key)}) {
-		return nil, nil, sdk.ErrStaleIdentity
-	}
-	if err := validate(record); err != nil {
-		return nil, nil, err
-	}
-	return cm, record, nil
+		return nil
+	},
+	Evidence: proveNoNativeEvidence,
 }
 
-// validateJournalRecord is shared by read-only lifecycle recovery and GC release.
+func journals(c client.Client) store { return store{Client: c, Format: format} }
+
+func selector(key sdk.AllocationKey) map[string]string {
+	return map[string]string{ownershipLabel: string(key.WorkspaceUID), providerLabel: string(key.ProviderUID)}
+}
+
+func labels(record *journalRecord) map[string]string { return selector(record.Request.Key) }
+
+func proveNoNativeEvidence(_ context.Context, _ client.Client, workspace *api.ExecutionWorkspace, _ string) error {
+	if len(workspace.Status.Endpoints) != 0 {
+		return fmt.Errorf("native lifecycle journal is missing after provider evidence")
+	}
+	for key, value := range workspace.Annotations {
+		if strings.HasPrefix(key, "orka.ai/substrate-") && value != "" {
+			return fmt.Errorf("legacy native lifecycle evidence cannot be adopted without its journal")
+		}
+	}
+	return nil
+}
+
+// RetainsData holds for every record whose profile suspends to data.
+func (r *journalRecord) RetainsData() bool { return r.SuspendEnabled }
+
 func validateJournalRecord(record *journalRecord) error {
 	if err := validateJournalStructure(record); err != nil {
 		return err
@@ -289,232 +215,76 @@ func validateJournalRecord(record *journalRecord) error {
 // validateJournalStructure checks infrastructure intent and instance fences,
 // but not the admitted request.
 func validateJournalStructure(record *journalRecord) error {
-	if record.TemplateSpec == nil || record.Template.Name == "" || record.Actor.Name == "" || record.Atespace == "" || record.Placement.UID == "" || record.Anchor.Name == "" || record.EgressPolicy.Name != egressPolicyName {
+	if record.TemplateSpec == nil || !kit.Present(record.Template.Name, record.Actor.Name, record.Atespace, string(record.Placement.UID), record.Anchor.Name) || record.EgressPolicy.Name != egressPolicyName {
 		return fmt.Errorf("native journal has incomplete infrastructure intent")
 	}
-	if record.Worker != nil && (record.Worker.AllocationID != record.Observation.Identity.AllocationID || record.Worker.InstanceID != record.Observation.Identity.InstanceID) {
+	if !record.SpareWorker.valid(record.RuntimePool) {
 		return sdk.ErrStaleIdentity
 	}
-	if spare := record.SpareWorker; spare != nil && (spare.Name != record.RuntimePool.Name || spare.UID == "" || spare.ProfileUID == "" || spare.Birth == "" || record.RuntimePool.CreateIssued || record.RuntimePool.UID != "" && (record.RuntimePool.UID != spare.UID || spare.Released || !spare.ClaimIssued)) {
-		return sdk.ErrStaleIdentity
-	}
-	if len(record.RetirementWorkers) > 16 {
-		return sdk.ErrStaleIdentity
+	identity := record.Observation.Identity
+	for _, worker := range record.fences() {
+		if worker.AllocationID != identity.AllocationID || worker.InstanceID != identity.InstanceID {
+			return sdk.ErrStaleIdentity
+		}
 	}
 	for _, worker := range record.RetirementWorkers {
-		if worker.AllocationID != record.Observation.Identity.AllocationID || worker.InstanceID != record.Observation.Identity.InstanceID || worker.Namespace != record.Placement.Namespace || worker.Pool != record.RuntimePool.Name || worker.PodUID == "" {
+		if worker.Namespace != record.Placement.Namespace || worker.Pool != record.RuntimePool.Name || worker.PodUID == "" {
 			return sdk.ErrStaleIdentity
 		}
 	}
+	if len(record.RetirementWorkers) > maxRetirementWorkers {
+		return sdk.ErrStaleIdentity
+	}
 	return nil
 }
 
-func encode(record *journalRecord) (string, error) {
-	data, err := json.Marshal(record)
-	if err != nil {
-		return "", err
+const maxRetirementWorkers = 16
+
+// fences lists every worker lifetime that may still host this instance.
+func (r *journalRecord) fences() []workerFence {
+	out := append([]workerFence(nil), r.RetirementWorkers...)
+	if r.Worker != nil {
+		out = append(out, *r.Worker)
 	}
-	if len(data) > MaxJournalBytes {
-		return "", fmt.Errorf("native journal exceeds recovery record limit")
-	}
-	return string(data), nil
-}
-func (d *Lifecycle) save(ctx context.Context, cm *corev1.ConfigMap, record *journalRecord) error {
-	if err := d.protectJournal(ctx, cm); err != nil {
-		return err
-	}
-	data, err := encode(record)
-	if err != nil {
-		return err
-	}
-	cm.Data = map[string]string{journalDataKey: data}
-	return d.client.Update(ctx, cm)
-}
-func (d *Lifecycle) archive(ctx context.Context, cm *corev1.ConfigMap, record *journalRecord) error {
-	archived := cm.DeepCopy()
-	archived.Name = historyKey(record.Request.Key, record.Request.Sequence).Name
-	archived.ResourceVersion = ""
-	archived.UID = ""
-	archived.CreationTimestamp = metav1.Time{}
-	archived.DeletionTimestamp = nil
-	archived.DeletionGracePeriodSeconds = nil
-	if !slices.Contains(archived.Finalizers, journalProtectionFinalizer) {
-		archived.Finalizers = append(archived.Finalizers, journalProtectionFinalizer)
-	}
-	archived.ManagedFields = nil
-	delete(archived.Annotations, journalReleasedAnnotation)
-	if err := d.client.Create(ctx, archived); err != nil {
-		if !apierrors.IsAlreadyExists(err) {
-			return err
-		}
-		_, existing, err := d.readAt(ctx, record.Request.Key, historyKey(record.Request.Key, record.Request.Sequence))
-		if err != nil {
-			return err
-		}
-		if !reflect.DeepEqual(existing, record) {
-			return sdk.ErrRequestConflict
-		}
-	}
-	return nil
-}
-func (d *Lifecycle) admitted(ctx context.Context, request sdk.WorkloadRequest) error {
-	workspace := &api.ExecutionWorkspace{}
-	if err := d.client.Get(ctx, types.NamespacedName{Namespace: request.Key.Namespace, Name: request.Key.Name}, workspace); err != nil {
-		return err
-	}
-	if err := admittedWorkspace(workspace, request); err != nil {
-		return err
-	}
-	provider := &api.ExecutionWorkspaceProvider{}
-	if err := d.client.Get(ctx, types.NamespacedName{Name: workspace.Spec.ProviderBinding.Name}, provider); err != nil {
-		return err
-	}
-	return admittedProvider(provider, request)
+	return out
 }
 
-// admittedWorkspace checks that the workspace currently admits exactly this
-// request.
-func admittedWorkspace(workspace *api.ExecutionWorkspace, request sdk.WorkloadRequest) error {
-	if workspace.UID != request.Key.WorkspaceUID || workspace.Spec.ProviderBinding.UID != request.Key.ProviderUID {
-		return sdk.ErrStaleIdentity
+func newRecord(request sdk.WorkloadRequest) *journalRecord {
+	id, start := "ate-"+kit.RandomID(), milestone()
+	return &journalRecord{
+		Record: kit.NewRecord(journalVersion, request, id, id), StartedAt: metav1.Time{Time: start.Time}, Timing: lifecycleTiming{AllocationStartedAt: start},
+		Actor: nativeReference{Name: id}, Template: nativeReference{Name: id + "-template"}, Anchor: nativeReference{Name: id + "-owner"}, EgressPolicy: nativeReference{Name: egressPolicyName},
 	}
-	if workspace.DeletionTimestamp != nil || workspace.Spec.Retirement != nil || workspace.Spec.DesiredState != api.ExecutionWorkspaceDesiredReady || !workspaceCurrentlyAdmittedByCore(workspace) || workspace.Spec.Workload == nil || workspace.Spec.Workload.Revision != request.Revision || workspace.Spec.Workload.Sequence != request.Sequence {
-		return sdk.ErrWorkspaceNotAdmitted
-	}
-	return sdk.ValidateWorkspaceWorkload(workspace)
 }
 
-// admittedProvider checks that the workspace's provider is this active one.
-func admittedProvider(provider *api.ExecutionWorkspaceProvider, request sdk.WorkloadRequest) error {
-	if provider.UID != request.Key.ProviderUID || provider.Spec.ControllerName != ControllerName {
-		return sdk.ErrStaleIdentity
-	}
-	if provider.Spec.LifecycleState == api.ExecutionWorkspaceProviderDisabled || provider.DeletionTimestamp != nil {
-		return sdk.ErrWorkspaceNotAdmitted
-	}
-	return nil
+// Lifecycle owns native resources; it never holds ACP credentials. Its client
+// must bypass the manager cache for marker, journal and Pod identity.
+type Lifecycle struct {
+	store
+	control         pb.ControlClient
+	config          Config
+	challengeClient challengeGetter
+	router          *routerChallengeGetter
+	// wait, set only by a workspace reconcile pass, learns the worker pool
+	// that pass waits on (worker_wakes.go).
+	wait *workerWait
 }
-func (d *Lifecycle) proveNoAllocation(ctx context.Context, key sdk.AllocationKey) error {
-	workspace := &api.ExecutionWorkspace{}
-	if err := d.client.Get(ctx, types.NamespacedName{Namespace: key.Namespace, Name: key.Name}, workspace); err != nil {
-		return err
-	}
-	if workspace.UID != key.WorkspaceUID || workspace.Spec.ProviderBinding.UID != key.ProviderUID {
-		return sdk.ErrStaleIdentity
-	}
-	if workspace.Status.Allocation != nil || workspace.Annotations[journalRequiredAnnotation] != "" {
-		return fmt.Errorf("native lifecycle journal is missing after allocation evidence")
-	}
-	if workspace.Status.ExternalID != "" || len(workspace.Status.Endpoints) != 0 {
-		return fmt.Errorf("native lifecycle journal is missing after provider evidence")
-	}
-	for key, value := range workspace.Annotations {
-		if strings.HasPrefix(key, "orka.ai/substrate-") && value != "" {
-			return fmt.Errorf("legacy native lifecycle evidence cannot be adopted without its journal")
-		}
-	}
-	return nil
+
+// New returns a lifecycle over a durable store. Its challenge reads share one
+// router connection until release.
+func New(c client.Client, control pb.ControlClient, config Config) *Lifecycle {
+	return &Lifecycle{store: journals(c), control: control, config: config, router: &routerChallengeGetter{config: config}}
 }
-func (d *Lifecycle) requireJournal(ctx context.Context, cm *corev1.ConfigMap, record *journalRecord) error {
-	if err := d.protectJournal(ctx, cm); err != nil {
-		return err
-	}
-	if cm.UID == "" {
-		return fmt.Errorf("native journal has no API-assigned UID")
-	}
-	workspace := &api.ExecutionWorkspace{}
-	if err := d.client.Get(ctx, types.NamespacedName{Namespace: record.Request.Key.Namespace, Name: record.Request.Key.Name}, workspace); err != nil {
-		return err
-	}
-	if workspace.UID != record.Request.Key.WorkspaceUID || workspace.Spec.ProviderBinding.UID != record.Request.Key.ProviderUID {
-		return sdk.ErrStaleIdentity
-	}
-	expected := cm.Name + "/" + string(cm.UID)
-	if marker := workspace.Annotations[journalRequiredAnnotation]; marker != "" {
-		if marker != expected {
-			return sdk.ErrStaleIdentity
-		}
-		return nil
-	}
-	if record.Template.CreateIssued || record.Actor.CreateIssued {
-		return fmt.Errorf("native journal marker disappeared after creation intent")
-	}
-	before := workspace.DeepCopy()
-	if workspace.Annotations == nil {
-		workspace.Annotations = map[string]string{}
-	}
-	workspace.Annotations[journalRequiredAnnotation] = expected
-	return d.client.Patch(ctx, workspace, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
-}
-func (d *Lifecycle) resolveProfile(ctx context.Context, record *journalRecord) error {
-	request := record.Request
-	if request.ParametersRef == nil || request.ParametersBinding == nil || request.ParametersRef.Group != profile.GroupVersion.Group || request.ParametersRef.Kind != "SubstrateWorkspaceProfile" {
-		return fmt.Errorf("native runtime requires an immutable SubstrateWorkspaceProfile")
-	}
-	// Hash the stored object, as core does, rather than a typed round trip:
-	// re-encoding normalizes values such as suspendAfterDetach ("5m" becomes
-	// "5m0s"), which would mismatch the hash core froze.
-	raw := &unstructured.Unstructured{}
-	raw.SetGroupVersionKind(profile.GroupVersion.WithKind("SubstrateWorkspaceProfile"))
-	if err := d.client.Get(ctx, types.NamespacedName{Namespace: request.Key.Namespace, Name: request.ParametersRef.Name}, raw); err != nil {
-		return err
-	}
-	object := &profile.SubstrateWorkspaceProfile{}
-	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(raw.Object, object); err != nil {
-		return err
-	}
-	if err := object.Validate(); err != nil {
-		return err
-	}
-	hash, err := sdk.ParametersProfileHash(raw)
-	if err != nil {
-		return err
-	}
-	if object.DeletionTimestamp != nil || object.UID != request.ParametersBinding.UID || object.Generation != request.ParametersBinding.Generation || hash != request.ParametersBinding.ProfileHash {
-		return sdk.ErrStaleIdentity
-	}
-	ref, err := object.Spec.TemplateRef.Resolve(object.Namespace)
-	if err != nil {
-		return err
-	}
-	record.Atespace = ref.Namespace
-	record.SuspendEnabled = object.Spec.Suspend != nil
-	for _, feature := range request.Runtime.RequiredFeatures {
-		if !record.SuspendEnabled && (feature == api.WorkspaceFeatureSuspend || feature == api.WorkspaceFeatureCheckpoint || feature == api.WorkspaceFeatureRestore) {
-			return fmt.Errorf("requested Data lifecycle features require a DataOnly profile")
-		}
-	}
-	if object.Spec.Retention != nil {
-		record.MaxSuspended = object.Spec.Retention.MaxSuspendedWorkspaces
-	}
-	workspace := &api.ExecutionWorkspace{}
-	if err := d.client.Get(ctx, clientKey(request.Key), workspace); err != nil {
-		return err
-	}
-	policy := workspace.Spec.Lifecycle.DeletionPolicy
-	if policy.ProviderResources != api.WorkspaceDeletionActionDelete || policy.Checkpoints != api.WorkspaceDeletionActionDelete || policy.PersistentVolumes != api.WorkspaceDeletionActionDelete {
-		return fmt.Errorf("native runtime requires delete disposition policy")
-	}
-	if record.SuspendEnabled {
-		// A workspace without a Session still needs the DataOnly layout to
-		// restore a checkpoint. If it is ever suspended, nothing resumes it, so
-		// the retention expiry below bounds that data instead of session reuse.
-		lifecycle := workspace.Spec.Lifecycle
-		if workspace.Spec.Mode != api.ExecutionWorkspaceModeInteractive || !slices.Contains(lifecycle.AllowedOnDetach, api.WorkspaceOnDetachSuspend) {
-			return fmt.Errorf("native suspension requires an interactive workspace that allows Suspend")
-		}
-		if (lifecycle.IdleTimeout == nil || lifecycle.IdleTimeout.Duration <= 0) && (lifecycle.MaxLifetime == nil || lifecycle.MaxLifetime.Duration <= 0) {
-			return fmt.Errorf("native suspension requires a positive retention expiry")
-		}
-		if record.MaxSuspended != nil && (lifecycle.MaxLifetime == nil || lifecycle.MaxLifetime.Duration <= 0) {
-			return fmt.Errorf("suspended count cap requires a positive maxLifetime")
-		}
-	}
-	if err := d.compileTemplate(ctx, record, ref.Name); err != nil {
-		return err
-	}
-	// The spare count is a mutable annotation outside the profile hash; an
-	// invalid value disables spares and the replenisher reports it.
-	spares, _ := spareWorkerCount(object.Annotations)
-	return d.prepareRuntimePool(ctx, record, spares, object.UID)
+
+func (d *Lifecycle) routerChallenges() *routerChallengeGetter { return d.router }
+
+// release closes the idle router connection this driver's challenge reads
+// kept open. The driver stays usable; a later read dials again.
+func (d *Lifecycle) release() { d.router.closeIdle() }
+
+// readForEgressRevocation reads a journal whose structure and identity are
+// exact but whose admitted request may no longer validate, for example after
+// a header became reserved. Only egress revocation may act on such a record.
+func (d *Lifecycle) readForEgressRevocation(ctx context.Context, key sdk.AllocationKey) (*corev1.ConfigMap, *journalRecord, error) {
+	return d.ReadAt(ctx, key, d.Key(key), validateJournalStructure)
 }

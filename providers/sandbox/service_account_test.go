@@ -91,7 +91,7 @@ func TestCleanSelectedServiceAccountPreservesFrozenIntent(t *testing.T) {
 		t.Fatal(err)
 	}
 	ready(t, c, request)
-	_, record, err := New(c).read(t.Context(), request.Key)
+	_, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil || record.Request.Revision != request.Revision || record.Request.Runtime.Template.Spec.ServiceAccountName != "clean-selected" || record.Request.Runtime.Template.Spec.DeprecatedServiceAccount != "default" {
 		t.Fatalf("frozen account intent changed: %v", err)
 	}
@@ -126,7 +126,7 @@ func TestAdmissionInjectedPullCredentialsNeverPublishStartup(t *testing.T) {
 	if observed, err := d.Observe(t.Context(), request.Key); err == nil || observed.Startup != nil {
 		t.Fatalf("admission-mutated Pod recovered Ready: %#v, %v", observed, err)
 	}
-	_, record, err := d.read(t.Context(), request.Key)
+	_, record, err := d.Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}

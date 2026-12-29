@@ -28,7 +28,7 @@ requires. #572 is included and does not block this implementation.
 
 ## Scope of verification
 
-The fake has a Pod mode for real materialization and a separate simulation mode for lifecycle conformance. `make check` builds and vets both modules, runs race tests and conformance, validates CRD pruning/defaulting and CEL rules, checks generated files, and checks module boundaries.
+The fake has a Pod mode for real materialization and a separate simulation mode for lifecycle conformance. `make check` builds, vets and lints both modules, runs race tests and conformance, validates CRD pruning/defaulting and CEL rules, checks generated files, and checks module boundaries.
 
 The standalone live proof uses two provider replicas sharing one leader Lease and distinct core/untrusted ServiceAccounts. It passed 16 checks covering ownership policy denials, attachment acknowledgement before Pod creation, exact Pod UID/revision startup, stale identity, and authorized retirement. The listener was independently observed Running and Ready with zero restarts.
 

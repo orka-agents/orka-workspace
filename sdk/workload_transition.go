@@ -39,44 +39,28 @@ func ValidateWorkloadTransition(previous *WorkloadRequest, next WorkloadRequest,
 	if next.Sequence != previous.Sequence+1 || next.PreviousInstance == nil {
 		return ErrRequestConflict
 	}
-	if observed == nil || observed.Key != previous.Key || observed.Sequence != previous.Sequence ||
-		observed.Identity.RequestRevision != previous.Revision || !observed.Identity.Valid() ||
-		*next.PreviousInstance != observed.Identity {
-		return ErrStaleIdentity
-	}
-	if observed.State != AllocationStopped || observed.Startup != nil {
-		return ErrInstanceRunning
-	}
-	if requireRetainedData && (next.RetainedData == nil || observed.RetainedData == nil) {
-		return fmt.Errorf("cold resume requires verified retained data")
-	}
-	if observed.RetainedData != nil || next.RetainedData != nil {
-		if observed.RetainedData == nil || next.RetainedData == nil ||
-			*observed.RetainedData != *next.RetainedData || !observed.RetainedData.Valid() ||
-			observed.RetainedData.SourceInstance != observed.Identity {
-			return fmt.Errorf("retained data does not match the exact stopped instance")
-		}
+	if err := validateStopped(*previous, next, observed, requireRetainedData); err != nil {
+		return err
 	}
 	// A workload incarnation may rotate its pool and bootstrap material. Class
 	// identity and provider parameters remain frozen for the workspace lifetime.
-	if (previous.Runtime == nil) != (next.Runtime == nil) ||
-		(previous.Runtime != nil && previous.Runtime.ClassBinding != next.Runtime.ClassBinding) ||
-		!sameParameters(previous, &next) || !sameCheckpoint(previous.RestoreFrom, next.RestoreFrom) {
+	if !sameValue(classBinding(previous), classBinding(&next)) || !sameValue(previous.RestoreFrom, next.RestoreFrom) ||
+		!sameValue(previous.ParametersRef, next.ParametersRef) || !sameValue(previous.ParametersBinding, next.ParametersBinding) {
 		return ErrRequestConflict
 	}
 	return nil
 }
 
-func sameCheckpoint(a, b *workspacev1alpha1.WorkloadCheckpointReference) bool {
-	return (a == nil && b == nil) || (a != nil && b != nil && *a == *b)
+func classBinding(request *WorkloadRequest) *workspacev1alpha1.ImmutableObjectBinding {
+	if request.Runtime == nil {
+		return nil
+	}
+	return &request.Runtime.ClassBinding
 }
 
-func sameParameters(a, b *WorkloadRequest) bool {
-	if (a.ParametersRef == nil) != (b.ParametersRef == nil) || (a.ParametersBinding == nil) != (b.ParametersBinding == nil) {
-		return false
-	}
-	return (a.ParametersRef == nil || *a.ParametersRef == *b.ParametersRef) &&
-		(a.ParametersBinding == nil || *a.ParametersBinding == *b.ParametersBinding)
+// sameValue compares optional immutable values.
+func sameValue[T comparable](a, b *T) bool {
+	return a == b || a != nil && b != nil && *a == *b
 }
 
 // ValidateWorkspaceWorkload checks the persisted handoff's immutable object
@@ -163,4 +147,24 @@ func SuspendOrStop(ctx context.Context, driver SuspendableLifecycle, key Allocat
 		return observed, true, fmt.Errorf("fallback stop after an expired suspend authorization published retained data")
 	}
 	return observed, true, err
+}
+
+// validateStopped proves next continues the exact instance that stopped.
+func validateStopped(previous, next WorkloadRequest, observed *AllocationObservation, requireRetainedData bool) error {
+	if observed == nil || observed.Key != previous.Key || observed.Sequence != previous.Sequence ||
+		observed.Identity.RequestRevision != previous.Revision || !observed.Identity.Valid() ||
+		*next.PreviousInstance != observed.Identity {
+		return ErrStaleIdentity
+	}
+	if observed.State != AllocationStopped || observed.Startup != nil {
+		return ErrInstanceRunning
+	}
+	if requireRetainedData && (next.RetainedData == nil || observed.RetainedData == nil) {
+		return fmt.Errorf("cold resume requires verified retained data")
+	}
+	retained := observed.RetainedData
+	if !sameValue(retained, next.RetainedData) || retained != nil && (!retained.Valid() || retained.SourceInstance != observed.Identity) {
+		return fmt.Errorf("retained data does not match the exact stopped instance")
+	}
+	return nil
 }

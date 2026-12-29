@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
+
 	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
 	pb "github.com/orka-agents/orka-workspace/providers/substrate/nativepb"
 	sdk "github.com/orka-agents/orka-workspace/sdk"
@@ -27,14 +29,14 @@ import (
 func pendingOnWorker(t *testing.T, r *ExecutionWorkspaceReconciler, c client.Client, native *nativeFixture, request sdk.WorkloadRequest) (types.NamespacedName, *pb.Worker) {
 	t.Helper()
 	native.registering = true
-	key := ctrl.Request{NamespacedName: clientKey(request.Key)}
+	key := ctrl.Request{NamespacedName: kit.WorkspaceKey(request.Key)}
 	for _, want := range []time.Duration{200 * time.Millisecond, 400 * time.Millisecond, 800 * time.Millisecond, time.Second} {
 		result, err := r.Reconcile(t.Context(), key)
 		if err != nil || result.RequeueAfter != want {
 			t.Fatalf("pending workspace requeued after %s (%v), want %s", result.RequeueAfter, err, want)
 		}
 	}
-	_, record, err := driver(c, native).read(t.Context(), request.Key)
+	_, record, err := driver(c, native).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +83,7 @@ func activate(native *nativeFixture, worker *pb.Worker) {
 func TestWorkerPodReadyEventWakesTheWaitingWorkspaceBeforeItsPoll(t *testing.T) {
 	c, native, request := fixture(t, false)
 	r := &ExecutionWorkspaceReconciler{Client: c, Control: native, Config: credentialConfig(), challengeClient: native}
-	key := ctrl.Request{NamespacedName: clientKey(request.Key)}
+	key := ctrl.Request{NamespacedName: kit.WorkspaceKey(request.Key)}
 	_, worker := pendingOnWorker(t, r, c, native, request)
 
 	clock := clocktesting.NewFakeClock(time.Now())
@@ -117,7 +119,7 @@ func TestWorkerPodReadyEventWakesTheWaitingWorkspaceBeforeItsPoll(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
-		if native.boots > boots && result.RequeueAfter == providerHeartbeatPeriod {
+		if native.boots > boots && result.RequeueAfter == kit.HeartbeatPeriod {
 			break
 		}
 	}
@@ -201,7 +203,7 @@ func TestWorkerEventsWakeOnlyWorkspacesWaitingOnThatPool(t *testing.T) {
 func TestNativeLagPollIsShortAndBounded(t *testing.T) {
 	c, native, request := fixture(t, false)
 	r := &ExecutionWorkspaceReconciler{Client: c, Control: native, Config: credentialConfig(), challengeClient: native}
-	key := ctrl.Request{NamespacedName: clientKey(request.Key)}
+	key := ctrl.Request{NamespacedName: kit.WorkspaceKey(request.Key)}
 	pool, worker := pendingOnWorker(t, r, c, native, request)
 	podEvent := func(pod *corev1.Pod) {
 		r.wakeWorkerWaiters(t.Context(), pod)
@@ -250,7 +252,7 @@ func TestWorkerEventWakeKeepsEveryPreResumeFence(t *testing.T) {
 		t.Run(change, func(t *testing.T) {
 			c, native, request := fixture(t, false)
 			r := &ExecutionWorkspaceReconciler{Client: c, Control: native, Config: credentialConfig(), challengeClient: native}
-			key := ctrl.Request{NamespacedName: clientKey(request.Key)}
+			key := ctrl.Request{NamespacedName: kit.WorkspaceKey(request.Key)}
 			_, worker := pendingOnWorker(t, r, c, native, request)
 			activate(native, worker)
 			old, ready := setPodReady(t, c, worker, true)
@@ -288,7 +290,7 @@ func TestWorkerEventWakeKeepsEveryPreResumeFence(t *testing.T) {
 func TestWorkerWakeRegistrationIsDroppedWithTheWorkspace(t *testing.T) {
 	c, native, request := fixture(t, false)
 	r := &ExecutionWorkspaceReconciler{Client: c, Control: native, Config: credentialConfig(), challengeClient: native}
-	key := ctrl.Request{NamespacedName: clientKey(request.Key)}
+	key := ctrl.Request{NamespacedName: kit.WorkspaceKey(request.Key)}
 	pool, _ := pendingOnWorker(t, r, c, native, request)
 	execution := &api.ExecutionWorkspace{}
 	if err := c.Get(t.Context(), key.NamespacedName, execution); err != nil {

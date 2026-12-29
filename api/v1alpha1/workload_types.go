@@ -3,6 +3,7 @@
 package v1alpha1
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -136,89 +137,54 @@ func WorkloadRevision(request WorkloadRequest) (string, error) {
 // Hash their defaulted form so the same intent keeps its revision after that
 // round trip. Schema tests exercise the actual API-server defaulting algorithm.
 func defaultEmbeddedWorkloadPod(pod *corev1.PodSpec) {
-	defaultEnv := func(env []corev1.EnvVar) {
-		for i := range env {
-			if ref := env[i].ValueFrom; ref != nil && ref.FileKeyRef != nil && ref.FileKeyRef.Optional == nil {
-				ref.FileKeyRef.Optional = new(false)
-			}
-		}
-	}
-	defaultPorts := func(ports []corev1.ContainerPort) {
-		for i := range ports {
-			if ports[i].Protocol == "" {
-				ports[i].Protocol = corev1.ProtocolTCP
-			}
-		}
-	}
-	defaultProbes := func(probes ...*corev1.Probe) {
-		for _, probe := range probes {
-			if probe != nil && probe.GRPC != nil && probe.GRPC.Service == nil {
-				probe.GRPC.Service = new(string)
-			}
-		}
-	}
 	for i := range pod.Containers {
-		defaultPorts(pod.Containers[i].Ports)
-		defaultEnv(pod.Containers[i].Env)
-		defaultProbes(pod.Containers[i].LivenessProbe, pod.Containers[i].ReadinessProbe, pod.Containers[i].StartupProbe)
+		defaultEmbeddedContainer((*corev1.EphemeralContainerCommon)(&pod.Containers[i]))
 	}
 	for i := range pod.InitContainers {
-		defaultPorts(pod.InitContainers[i].Ports)
-		defaultEnv(pod.InitContainers[i].Env)
-		defaultProbes(pod.InitContainers[i].LivenessProbe, pod.InitContainers[i].ReadinessProbe, pod.InitContainers[i].StartupProbe)
+		defaultEmbeddedContainer((*corev1.EphemeralContainerCommon)(&pod.InitContainers[i]))
 	}
 	for i := range pod.EphemeralContainers {
-		defaultPorts(pod.EphemeralContainers[i].Ports)
-		defaultEnv(pod.EphemeralContainers[i].Env)
-		defaultProbes(pod.EphemeralContainers[i].LivenessProbe, pod.EphemeralContainers[i].ReadinessProbe, pod.EphemeralContainers[i].StartupProbe)
+		defaultEmbeddedContainer(&pod.EphemeralContainers[i].EphemeralContainerCommon)
 	}
-	for i := range pod.Volumes {
-		volume := &pod.Volumes[i]
+	for _, volume := range pod.Volumes {
 		if disk := volume.AzureDisk; disk != nil {
-			if disk.FSType == nil {
-				disk.FSType = new("ext4")
-			}
-			if disk.ReadOnly == nil {
-				disk.ReadOnly = new(false)
-			}
+			disk.FSType = cmp.Or(disk.FSType, new("ext4"))
+			disk.ReadOnly = cmp.Or(disk.ReadOnly, new(false))
 		}
-		if disk := volume.ISCSI; disk != nil && disk.ISCSIInterface == "" {
-			disk.ISCSIInterface = "default"
+		if disk := volume.ISCSI; disk != nil {
+			disk.ISCSIInterface = cmp.Or(disk.ISCSIInterface, "default")
 		}
 		if disk := volume.RBD; disk != nil {
-			if disk.Keyring == "" {
-				disk.Keyring = "/etc/ceph/keyring"
-			}
-			if disk.RBDPool == "" {
-				disk.RBDPool = "rbd"
-			}
-			if disk.RadosUser == "" {
-				disk.RadosUser = "admin"
-			}
+			disk.Keyring = cmp.Or(disk.Keyring, "/etc/ceph/keyring")
+			disk.RBDPool = cmp.Or(disk.RBDPool, "rbd")
+			disk.RadosUser = cmp.Or(disk.RadosUser, "admin")
 		}
 		if disk := volume.ScaleIO; disk != nil {
-			if disk.FSType == "" {
-				disk.FSType = "xfs"
-			}
-			if disk.StorageMode == "" {
-				disk.StorageMode = "ThinProvisioned"
-			}
+			disk.FSType = cmp.Or(disk.FSType, "xfs")
+			disk.StorageMode = cmp.Or(disk.StorageMode, "ThinProvisioned")
+		}
+	}
+}
+
+func defaultEmbeddedContainer(container *corev1.EphemeralContainerCommon) {
+	for i := range container.Ports {
+		container.Ports[i].Protocol = cmp.Or(container.Ports[i].Protocol, corev1.ProtocolTCP)
+	}
+	for _, env := range container.Env {
+		if env.ValueFrom != nil && env.ValueFrom.FileKeyRef != nil {
+			env.ValueFrom.FileKeyRef.Optional = cmp.Or(env.ValueFrom.FileKeyRef.Optional, new(false))
+		}
+	}
+	for _, probe := range []*corev1.Probe{container.LivenessProbe, container.ReadinessProbe, container.StartupProbe} {
+		if probe != nil && probe.GRPC != nil {
+			probe.GRPC.Service = cmp.Or(probe.GRPC.Service, new(string))
 		}
 	}
 }
 
 func (r WorkloadRequest) Validate() error {
-	if r.RestoreFrom != nil && (r.RestoreFrom.Name == "" || r.RestoreFrom.UID == "" || !validDigest(r.RestoreFrom.Digest)) {
-		return fmt.Errorf("restore requires exact checkpoint name, UID and digest")
-	}
-	if r.Sequence < 1 || (r.Sequence == 1) != (r.PreviousInstance == nil) {
-		return fmt.Errorf("first workload sequence must be one; replacements require the previous instance")
-	}
-	if r.PreviousInstance != nil && !r.PreviousInstance.Valid() {
-		return ErrStaleIdentity
-	}
-	if r.RetainedData != nil && (r.PreviousInstance == nil || r.RetainedData.SourceInstance != *r.PreviousInstance || !r.RetainedData.Valid()) {
-		return fmt.Errorf("cold resume requires retained data from the exact previous instance")
+	if err := r.validateLineage(); err != nil {
+		return err
 	}
 	if err := r.Key.Validate(); err != nil {
 		return err
@@ -226,14 +192,8 @@ func (r WorkloadRequest) Validate() error {
 	if err := validatePinnedImage(r.Image); err != nil {
 		return err
 	}
-	if r.ParametersRef != nil && (r.ParametersRef.Group == "" || r.ParametersRef.Kind == "" || r.ParametersRef.Name == "") {
-		return fmt.Errorf("parameter reference requires group, kind and name")
-	}
-	if (r.ParametersRef == nil) != (r.ParametersBinding == nil) {
-		return fmt.Errorf("parameter reference and immutable binding must be supplied together")
-	}
-	if r.ParametersBinding != nil && (r.ParametersBinding.Name != r.ParametersRef.Name || !validBinding(*r.ParametersBinding)) {
-		return fmt.Errorf("parameter binding must pin the referenced name, UID, generation and profile hash")
+	if err := r.validateParameters(); err != nil {
+		return err
 	}
 	if r.Runtime != nil {
 		if err := r.validateRuntime(); err != nil {
@@ -246,6 +206,36 @@ func (r WorkloadRequest) Validate() error {
 	}
 	if r.Revision != revision {
 		return ErrRequestConflict
+	}
+	return nil
+}
+
+// validateLineage checks what this sequence continues or restores.
+func (r WorkloadRequest) validateLineage() error {
+	if r.RestoreFrom != nil && (r.RestoreFrom.Name == "" || r.RestoreFrom.UID == "" || !validDigest(r.RestoreFrom.Digest)) {
+		return fmt.Errorf("restore requires exact checkpoint name, UID and digest")
+	}
+	if r.Sequence < 1 || (r.Sequence == 1) != (r.PreviousInstance == nil) {
+		return fmt.Errorf("first workload sequence must be one; replacements require the previous instance")
+	}
+	if r.PreviousInstance != nil && !r.PreviousInstance.Valid() {
+		return ErrStaleIdentity
+	}
+	if r.RetainedData != nil && (r.PreviousInstance == nil || r.RetainedData.SourceInstance != *r.PreviousInstance || !r.RetainedData.Valid()) {
+		return fmt.Errorf("cold resume requires retained data from the exact previous instance")
+	}
+	return nil
+}
+
+func (r WorkloadRequest) validateParameters() error {
+	if r.ParametersRef != nil && (r.ParametersRef.Group == "" || r.ParametersRef.Kind == "" || r.ParametersRef.Name == "") {
+		return fmt.Errorf("parameter reference requires group, kind and name")
+	}
+	if (r.ParametersRef == nil) != (r.ParametersBinding == nil) {
+		return fmt.Errorf("parameter reference and immutable binding must be supplied together")
+	}
+	if r.ParametersBinding != nil && (r.ParametersBinding.Name != r.ParametersRef.Name || !validBinding(*r.ParametersBinding)) {
+		return fmt.Errorf("parameter binding must pin the referenced name, UID, generation and profile hash")
 	}
 	return nil
 }
@@ -302,51 +292,80 @@ func (r WorkloadRequest) validateRuntime() error {
 	if pod.AutomountServiceAccountToken == nil || *pod.AutomountServiceAccountToken {
 		return fmt.Errorf("runtime must explicitly disable ServiceAccount token mounting")
 	}
-	found := false
-	for _, container := range append(append([]corev1.Container(nil), pod.InitContainers...), pod.Containers...) {
-		if err := validatePinnedImage(container.Image); err != nil {
-			return fmt.Errorf("runtime container %q: %w", container.Name, err)
-		}
-		if len(container.EnvFrom) != 0 {
-			return fmt.Errorf("runtime environment sources must be resolved before allocation")
-		}
-		for _, env := range container.Env {
-			if env.ValueFrom != nil && (env.ValueFrom.SecretKeyRef != nil || env.ValueFrom.ConfigMapKeyRef != nil || env.ValueFrom.FileKeyRef != nil) {
-				return fmt.Errorf("runtime environment cannot resolve mutable configuration or credentials")
-			}
+	for _, container := range slices.Concat(pod.InitContainers, pod.Containers) {
+		if err := validatePublicContainer(container); err != nil {
+			return err
 		}
 	}
-	for _, container := range pod.Containers {
-		if container.Name != runtime.ContainerName {
+	if err := r.validateSupervisor(); err != nil {
+		return err
+	}
+	for _, volume := range pod.Volumes {
+		if err := validatePublicVolume(volume); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateSupervisor matches the runtime container to the frozen request.
+func (r WorkloadRequest) validateSupervisor() error {
+	type definition struct {
+		Image         string
+		Command, Args []string
+		Resources     corev1.ResourceRequirements
+	}
+	found, want := false, definition{r.Image, r.Command, r.Args, r.Resources}
+	for _, container := range r.Runtime.Template.Spec.Containers {
+		if container.Name != r.Runtime.ContainerName {
 			continue
 		}
 		found = true
-		if container.Image != r.Image || !apiequality.Semantic.DeepEqual(container.Command, r.Command) ||
-			!apiequality.Semantic.DeepEqual(container.Args, r.Args) || !apiequality.Semantic.DeepEqual(container.Resources, r.Resources) {
+		if !apiequality.Semantic.DeepEqual(definition{container.Image, container.Command, container.Args, container.Resources}, want) {
 			return fmt.Errorf("runtime container must match the frozen image, command, arguments and resources")
 		}
 	}
 	if !found {
 		return fmt.Errorf("runtime container is missing from the template")
 	}
-	for _, volume := range pod.Volumes {
-		if volumeUsesSecret(volume.VolumeSource) || volume.ConfigMap != nil {
-			return fmt.Errorf("runtime cannot reference credential Secrets or mutable configuration before bootstrap")
+	return nil
+}
+
+// validatePublicContainer rejects mutable images and environment that would
+// resolve credentials or configuration after admission.
+func validatePublicContainer(container corev1.Container) error {
+	if err := validatePinnedImage(container.Image); err != nil {
+		return fmt.Errorf("runtime container %q: %w", container.Name, err)
+	}
+	if len(container.EnvFrom) != 0 {
+		return fmt.Errorf("runtime environment sources must be resolved before allocation")
+	}
+	for _, env := range container.Env {
+		if source := env.ValueFrom; source != nil && (source.SecretKeyRef != nil || source.ConfigMapKeyRef != nil || source.FileKeyRef != nil) {
+			return fmt.Errorf("runtime environment cannot resolve mutable configuration or credentials")
 		}
-		if volume.Image != nil {
-			if err := validatePinnedImage(volume.Image.Reference); err != nil {
-				return fmt.Errorf("runtime image volume %q: %w", volume.Name, err)
-			}
+	}
+	return nil
+}
+
+func validatePublicVolume(volume corev1.Volume) error {
+	if volumeUsesSecret(volume.VolumeSource) || volume.ConfigMap != nil {
+		return fmt.Errorf("runtime cannot reference credential Secrets or mutable configuration before bootstrap")
+	}
+	if volume.Image != nil {
+		if err := validatePinnedImage(volume.Image.Reference); err != nil {
+			return fmt.Errorf("runtime image volume %q: %w", volume.Name, err)
 		}
-		if volume.Projected != nil {
-			for _, source := range volume.Projected.Sources {
-				// Only downward metadata belongs in public allocation intent.
-				// Reject unknown or mixed sources as well as credential/config
-				// projections, including certificate and trust-bundle rotation.
-				if source.DownwardAPI == nil || !apiequality.Semantic.DeepEqual(source, corev1.VolumeProjection{DownwardAPI: source.DownwardAPI}) {
-					return fmt.Errorf("runtime projected volumes allow only downward API metadata before bootstrap")
-				}
-			}
+	}
+	if volume.Projected == nil {
+		return nil
+	}
+	for _, source := range volume.Projected.Sources {
+		// Only downward metadata belongs in public allocation intent. Reject
+		// unknown or mixed sources as well as credential and configuration
+		// projections, including certificate and trust-bundle rotation.
+		if source.DownwardAPI == nil || !apiequality.Semantic.DeepEqual(source, corev1.VolumeProjection{DownwardAPI: source.DownwardAPI}) {
+			return fmt.Errorf("runtime projected volumes allow only downward API metadata before bootstrap")
 		}
 	}
 	return nil
@@ -490,70 +509,73 @@ func ValidateStartup(request WorkloadRequest, observed AllocationObservation) er
 	if err := request.Validate(); err != nil {
 		return err
 	}
-	if observed.Sequence != request.Sequence || observed.Key != request.Key || observed.Identity.RequestRevision != request.Revision ||
-		observed.Identity.AllocationID == "" || observed.Identity.InstanceID == "" {
+	if observed.Sequence != request.Sequence || observed.Key != request.Key || observed.Identity.RequestRevision != request.Revision || !observed.Identity.Valid() {
 		return ErrStaleIdentity
 	}
-	if observed.State != AllocationReady || observed.Startup == nil {
+	evidence := observed.Startup
+	if observed.State != AllocationReady || evidence == nil {
 		return fmt.Errorf("startup evidence is not ready")
 	}
-	evidence := observed.Startup
 	if evidence.ContractVersion != LifecycleContractV1 || evidence.Identity != observed.Identity {
 		return ErrStaleIdentity
 	}
-	u, err := url.Parse(evidence.Endpoint)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	if err := evidence.validateListener(request.Runtime); err != nil {
+		return err
+	}
+	switch {
+	case request.Runtime != nil && evidence.Pod == nil && evidence.Process == nil:
+		return fmt.Errorf("runtime startup requires an exact Pod or native process identity")
+	case evidence.Pod != nil && !evidence.Pod.complete():
+		return fmt.Errorf("startup Pod reference requires namespace, name and UID")
+	case evidence.Process != nil && (evidence.Pod != nil || !evidence.Process.complete()):
+		return fmt.Errorf("native startup requires exact process, worker and sealed challenge identities")
+	}
+	return evidence.validateVolumes()
+}
+
+func (e *StartupEvidence) validateVolumes() error {
+	volumes := map[string]bool{}
+	for _, volume := range e.PersistentVolumes {
+		exact := volume.VolumeName != "" && volume.Claim.complete() && volume.Volume.Name != "" && volume.Volume.UID != ""
+		if !exact || volumes[volume.VolumeName] || e.Pod == nil || volume.Claim.Namespace != e.Pod.Namespace {
+			return fmt.Errorf("persistent volume evidence requires unique mounts and exact claim/volume identities")
+		}
+		volumes[volume.VolumeName] = true
+	}
+	return nil
+}
+
+func (p PodReference) complete() bool {
+	return p.Namespace != "" && p.Name != "" && p.UID != ""
+}
+
+func (p NativeProcessEvidence) complete() bool {
+	return p.Namespace != "" && p.Name != "" && p.UID != "" && p.Version >= 1 && p.Worker.complete() && validDigest(p.ChallengeSHA256)
+}
+
+// validateListener checks that the endpoint reaches the admitted bootstrap
+// listener. A routed authority is not the process listener: its target reaches
+// the process's default port, which must then be the admitted one.
+func (e *StartupEvidence) validateListener(runtime *RuntimeWorkload) error {
+	u, err := url.Parse(e.Endpoint)
+	if err != nil || u.Scheme != "http" && u.Scheme != "https" || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return fmt.Errorf("startup endpoint must be an HTTP(S) URL without credentials, query or fragment")
 	}
-	port := 80
-	if u.Scheme == "https" {
-		port = 443
+	port, err := strconv.Atoi(cmp.Or(u.Port(), map[string]string{"http": "80", "https": "443"}[u.Scheme]))
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("startup endpoint port must be between 1 and 65535")
 	}
-	if explicit := u.Port(); explicit != "" {
-		number, err := strconv.Atoi(explicit)
-		if err != nil || number < 1 || number > 65535 {
-			return fmt.Errorf("startup endpoint port must be between 1 and 65535")
-		}
-		port = number
-	}
-	routed := evidence.Process != nil && evidence.Process.RouterTarget != ""
-	if routed {
-		// The router authority is not the process listener. Its target reaches
-		// the process's default port, which must be the admitted listener.
-		p := evidence.Process
+	if p := e.Process; p != nil && p.RouterTarget != "" {
 		if u.Scheme != "https" {
 			return fmt.Errorf("routed startup endpoint must use HTTPS")
 		}
 		if p.RouterTarget != p.Namespace+"/"+p.Name || strings.Count(p.RouterTarget, "/") != 1 {
 			return fmt.Errorf("native router target must equal the exact process namespace and name")
 		}
-		if request.Runtime != nil && request.Runtime.BootstrapPort != NativeRouterTargetPort {
-			return fmt.Errorf("routed native startup requires the admitted bootstrap port %d", NativeRouterTargetPort)
-		}
-	} else if request.Runtime != nil && int(request.Runtime.BootstrapPort) != port {
-		return fmt.Errorf("startup endpoint port differs from the admitted bootstrap port")
+		port = NativeRouterTargetPort
 	}
-	if request.Runtime != nil && evidence.Pod == nil && evidence.Process == nil {
-		return fmt.Errorf("runtime startup requires an exact Pod or native process identity")
-	}
-	if evidence.Pod != nil && (evidence.Pod.Namespace == "" || evidence.Pod.Name == "" || evidence.Pod.UID == "") {
-		return fmt.Errorf("startup Pod reference requires namespace, name and UID")
-	}
-	if evidence.Process != nil {
-		p := evidence.Process
-		if evidence.Pod != nil || p.Namespace == "" || p.Name == "" || p.UID == "" || p.Version < 1 ||
-			p.Worker.Namespace == "" || p.Worker.Name == "" || p.Worker.UID == "" || !validDigest(p.ChallengeSHA256) {
-			return fmt.Errorf("native startup requires exact process, worker and sealed challenge identities")
-		}
-	}
-	volumes := map[string]bool{}
-	for _, volume := range evidence.PersistentVolumes {
-		if volume.VolumeName == "" || volumes[volume.VolumeName] || evidence.Pod == nil ||
-			volume.Claim.Namespace != evidence.Pod.Namespace || volume.Claim.Name == "" || volume.Claim.UID == "" ||
-			volume.Volume.Name == "" || volume.Volume.UID == "" {
-			return fmt.Errorf("persistent volume evidence requires unique mounts and exact claim/volume identities")
-		}
-		volumes[volume.VolumeName] = true
+	if runtime != nil && int(runtime.BootstrapPort) != port {
+		return fmt.Errorf("startup listener port %d differs from the admitted bootstrap port", port)
 	}
 	return nil
 }

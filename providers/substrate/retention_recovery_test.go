@@ -5,6 +5,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
 	pb "github.com/orka-agents/orka-workspace/providers/substrate/nativepb"
 	sdk "github.com/orka-agents/orka-workspace/sdk"
 	corev1 "k8s.io/api/core/v1"
@@ -18,28 +21,28 @@ func TestMissingRetentionLedgerRejectsUnreadableJournalBeforeCapture(t *testing.
 			c, native, request := fixture(t, true)
 			request = cappedRequest(t, c, request, 1)
 			first := ready(t, c, native, request)
-			_, record, err := driver(c, native).read(t.Context(), request.Key)
+			_, record, err := driver(c, native).Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
-			object := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: request.Key.Namespace, Name: "substrate-workspace-unrecoverable", Labels: map[string]string{providerLabel: string(request.Key.ProviderUID)}}, Data: map[string]string{journalDataKey: "{"}}
+			object := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: request.Key.Namespace, Name: "substrate-workspace-unrecoverable", Labels: map[string]string{providerLabel: string(request.Key.ProviderUID)}}, Data: map[string]string{kit.JournalDataKey: "{"}}
 			switch corruption {
 			case "missing record":
 				object.Name = "substrate-history-unrecoverable"
 				object.Data = nil
 			case "oversized record":
-				object.Data[journalDataKey] = strings.Repeat(" ", MaxJournalBytes+1)
+				object.Data[kit.JournalDataKey] = strings.Repeat(" ", kit.MaxJournalBytes+1)
 			case "unknown version", "invalid identity":
-				copy := *record
-				copy.Operation = "suspend"
+				changed := *record
+				changed.Operation = "suspend"
 				if corruption == "unknown version" {
-					copy.Version = "substrate.workspace.journal.future"
+					changed.Version = "substrate.workspace.journal.future"
 				}
-				raw, err := json.Marshal(&copy)
+				raw, err := json.Marshal(&changed)
 				if err != nil {
 					t.Fatal(err)
 				}
-				object.Data[journalDataKey] = string(raw)
+				object.Data[kit.JournalDataKey] = string(raw)
 			case "record at other name":
 				object.Name = "unrecoverable-provider-record"
 			}
@@ -55,7 +58,7 @@ func TestMissingRetentionLedgerRejectsUnreadableJournalBeforeCapture(t *testing.
 			if err := c.Get(t.Context(), retentionKey(record), &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
 				t.Fatalf("failed occupancy accounting created a new ledger: %v", err)
 			}
-			_, after, err := driver(c, native).read(t.Context(), request.Key)
+			_, after, err := driver(c, native).Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -89,7 +92,7 @@ func TestResetRetentionLedgerCannotAdmitPastRetainedOccupants(t *testing.T) {
 			retired(t, c, native, request, first.Identity, true)
 			second := restoreRequest(t, c, request, nil)
 			secondReady := ready(t, c, native, second)
-			_, record, err := driver(c, native).read(t.Context(), request.Key)
+			_, record, err := driver(c, native).Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -145,6 +148,12 @@ func TestResumedWorkspaceHistoryDoesNotHoldSuspendedCapacity(t *testing.T) {
 }
 
 func TestResetRetentionLedgerKeepsUnfinishedResumeReservation(t *testing.T) {
+	for _, reset := range []string{"edited", "missing"} {
+		t.Run(reset, func(t *testing.T) { testResetLedgerKeepsReservation(t, reset == "missing") })
+	}
+}
+
+func testResetLedgerKeepsReservation(t *testing.T, missing bool) {
 	c, native, request := fixture(t, true)
 	request = cappedRequest(t, c, request, 1)
 	first := ready(t, c, native, request)
@@ -165,7 +174,7 @@ func TestResetRetentionLedgerKeepsUnfinishedResumeReservation(t *testing.T) {
 		t.Fatalf("resume unexpectedly finished in one step: state=%q err=%v", observed.State, err)
 	}
 	native.registering = false
-	_, record, err := driver(c, native).read(t.Context(), request.Key)
+	_, record, err := driver(c, native).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,9 +187,17 @@ func TestResetRetentionLedgerKeepsUnfinishedResumeReservation(t *testing.T) {
 	if err := c.Get(t.Context(), retentionKey(record), ledger); err != nil {
 		t.Fatal(err)
 	}
-	ledger.Data = map[string]string{"limit": ledger.Data["limit"]}
-	if err := c.Update(t.Context(), ledger); err != nil {
-		t.Fatal(err)
+	if missing {
+		// Without the archived suspension, only the live reservation is evidence.
+		if err := c.Delete(t.Context(), ledger); err != nil {
+			t.Fatal(err)
+		}
+		deleteHistories(t, c)
+	} else {
+		ledger.Data = map[string]string{"limit": ledger.Data["limit"]}
+		if err := c.Update(t.Context(), ledger); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, err := driver(c, native).SuspendInstance(t.Context(), second.Key, secondReady.Identity, nil); err == nil || !strings.Contains(err.Error(), "missing retained workspace") {
 		t.Fatalf("reset ledger ignored an unfinished resume reservation: %v", err)
@@ -189,7 +206,7 @@ func TestResetRetentionLedgerKeepsUnfinishedResumeReservation(t *testing.T) {
 		worker.Status.State = pb.WorkerState_WORKER_STATE_ACTIVE
 	}
 	ready(t, c, native, next)
-	_, record, err = driver(c, native).read(t.Context(), request.Key)
+	_, record, err = driver(c, native).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,5 +215,54 @@ func TestResetRetentionLedgerKeepsUnfinishedResumeReservation(t *testing.T) {
 	}
 	if out := retired(t, c, native, second, secondReady.Identity, true); out.RetainedData == nil {
 		t.Fatal("released reservation still blocked suspension")
+	}
+}
+
+func deleteHistories(t *testing.T, c client.Client) {
+	t.Helper()
+	objects := &corev1.ConfigMapList{}
+	if err := c.List(t.Context(), objects); err != nil {
+		t.Fatal(err)
+	}
+	for _, object := range objects.Items {
+		if !strings.HasPrefix(object.Name, "substrate-history-") {
+			continue
+		}
+		object.Finalizers = nil
+		if err := c.Update(t.Context(), &object); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Delete(t.Context(), &object); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Stop can retire an instance after its checkpoint was captured but before
+// suspension proved it. That checkpoint must not seed a successor.
+func TestSuccessorRequiresRetainedDataProof(t *testing.T) {
+	c, native, request := fixture(t, true)
+	first := ready(t, c, native, request)
+	retired(t, c, native, request, first.Identity, true)
+	cm, record, err := driver(c, native).Read(t.Context(), request.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record.Operation, record.Observation.RetainedData = kit.OperationStop, nil
+	if record.Checkpoint == nil {
+		t.Fatal("suspension captured no checkpoint")
+	}
+	if err := driver(c, native).Save(t.Context(), cm, record); err != nil {
+		t.Fatal(err)
+	}
+	next := *request.DeepCopy()
+	next.Sequence++
+	next.PreviousInstance = &first.Identity
+	next.Revision, _ = sdk.WorkloadRevision(next)
+	if err := admit(c)(t.Context(), next); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := driver(c, native).EnsureAllocation(t.Context(), next); err == nil || !strings.Contains(err.Error(), "verified retained data") {
+		t.Fatalf("successor started without retained data proof: %v", err)
 	}
 }

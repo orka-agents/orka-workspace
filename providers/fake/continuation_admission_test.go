@@ -60,7 +60,7 @@ func (d *checkedLineageLifecycle) EnsureAllocation(ctx context.Context, request 
 	forged := readErr == nil && before.RetainedData != nil && request.RetainedData != nil && *request.RetainedData != *before.RetainedData
 	if forged {
 		(*d.forgedAttempts)++
-		workspace := workspaceFor(d.t, d.client, request.Key)
+		workspace := workspaceFor(d.t, d.Client, request.Key)
 		if !reflect.DeepEqual(*workspace.Spec.Workload, request) {
 			d.t.Fatal("adversarial request is not exactly admitted")
 		}

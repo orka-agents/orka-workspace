@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
+
 	pb "github.com/orka-agents/orka-workspace/providers/substrate/nativepb"
 	sdk "github.com/orka-agents/orka-workspace/sdk"
 	"google.golang.org/grpc"
@@ -54,7 +56,7 @@ func TestSuspensionRejectionAndUnknownDeliveryRemainActionableAfterRestart(t *te
 					t.Fatal("unresolved suspension reported startup or retained data")
 				}
 			}
-			_, record, err := d.read(t.Context(), request.Key)
+			_, record, err := d.Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -93,7 +95,7 @@ func TestSuspensionLostResponseRecoversExactDataWithoutDuplicateRPC(t *testing.T
 			t.Fatalf("known native SUSPENDING progress failed or replayed: %v", err)
 		}
 	}
-	_, record, err := d.read(t.Context(), request.Key)
+	_, record, err := d.Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,17 +127,17 @@ func TestLegacyIssuedSuspensionUsesExactBackendStateWithoutReplay(t *testing.T) 
 			c, native, request := fixture(t, true)
 			first := ready(t, c, native, request)
 			d := driver(c, native)
-			cm, record, err := d.read(t.Context(), request.Key)
+			cm, record, err := d.Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
 			actor := native.actors[metaKey(&pb.ResourceMetadata{Atespace: record.Atespace, Name: record.Actor.Name})]
 			record.Operation = "suspend"
 			record.Pending = &checkpointIntent{Name: "legacy-checkpoint", SuspendIssued: true, PriorGeneration: actor.Status.LastAssignedGeneration, PriorSnapshotDigest: snapshotDigest(latestSnapshot(actor))}
-			record.Observation = pendingObservation(record)
+			record.Observation = record.Withdrawn()
 			actor.Status.State = state
 			native.workers[record.Worker.Name].Status.State = pb.WorkerState_WORKER_STATE_DRAINING
-			if err := d.save(t.Context(), cm, record); err != nil {
+			if err := d.Save(t.Context(), cm, record); err != nil {
 				t.Fatal(err)
 			}
 			for range 2 {
@@ -146,7 +148,7 @@ func TestLegacyIssuedSuspensionUsesExactBackendStateWithoutReplay(t *testing.T) 
 					}
 				} else if state == pb.ActorState_ACTOR_STATE_CRASHED {
 					// A crashed source is an exact loss: it fails without replay.
-					if _, failed, readErr := d.read(t.Context(), request.Key); readErr != nil || failed.Failure == "" {
+					if _, failed, readErr := d.Read(t.Context(), request.Key); readErr != nil || failed.Failure == "" {
 						t.Fatalf("crashed capture source was not recorded as failed: %v %v", err, readErr)
 					}
 				} else if err == nil || !strings.Contains(err.Error(), "outcome is unresolved") {
@@ -197,7 +199,7 @@ func TestSuspensionNotIssuedBeforeDeadlineIsAbandonedToStop(t *testing.T) {
 			lostWithdrawal := strings.HasPrefix(test, "issuance withdrawal is lost")
 			if test == "deadline passes while journaling issuance" || lostWithdrawal {
 				control.hook = func() error { return nil }
-				d.client = &issuanceJournalDelay{Client: c, expire: func() { window = metav1.NewTime(time.Now().Add(-time.Hour)) }, failNext: lostWithdrawal}
+				d.Client = &issuanceJournalDelay{Client: c, expire: func() { window = metav1.NewTime(time.Now().Add(-time.Hour)) }, failNext: lostWithdrawal}
 			}
 			_, err := d.SuspendInstance(t.Context(), request.Key, first.Identity, &window)
 			if test != "journaled intent retried after deadline" {
@@ -215,7 +217,7 @@ func TestSuspensionNotIssuedBeforeDeadlineIsAbandonedToStop(t *testing.T) {
 					t.Fatalf("unissued suspension resumed after its deadline: %v", err)
 				}
 			}
-			_, record, err := driver(c, native).read(t.Context(), request.Key)
+			_, record, err := driver(c, native).Read(t.Context(), request.Key)
 			// A lost withdrawal leaves the issuance marker without an RPC.
 			if err != nil || record.Operation != "suspend" || record.Pending == nil || record.Pending.SuspendIssued != lostWithdrawal || native.suspends != 0 {
 				t.Fatalf("suspension started after its deadline: %v suspends=%d", err, native.suspends)
@@ -259,7 +261,7 @@ func (c *issuanceJournalDelay) Update(ctx context.Context, object client.Object,
 		return errors.New("journal write lost")
 	}
 	err := c.Client.Update(ctx, object, options...)
-	if cm, ok := object.(*corev1.ConfigMap); ok && err == nil && !c.expired && strings.Contains(cm.Data[journalDataKey], `"suspendIssued":true`) {
+	if cm, ok := object.(*corev1.ConfigMap); ok && err == nil && !c.expired && strings.Contains(cm.Data[kit.JournalDataKey], `"suspendIssued":true`) {
 		c.expired = true
 		c.expire()
 	}

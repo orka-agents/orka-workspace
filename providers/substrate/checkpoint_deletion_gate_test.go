@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
+	sdk "github.com/orka-agents/orka-workspace/sdk"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -44,7 +46,7 @@ func TestCheckpointNewExportRequiresAvailableExactProvider(t *testing.T) {
 				}
 			case "missing source":
 				workspace := &api.ExecutionWorkspace{}
-				if err := c.Get(t.Context(), clientKey(request.Key), workspace); err != nil {
+				if err := c.Get(t.Context(), kit.WorkspaceKey(request.Key), workspace); err != nil {
 					t.Fatal(err)
 				}
 				if err := c.Delete(t.Context(), workspace, client.Preconditions{UID: &workspace.UID}); err != nil {
@@ -188,4 +190,35 @@ func assertCheckpointJournalsUnchanged(t *testing.T, c client.Client, before *co
 	if !reflect.DeepEqual(before, current) {
 		t.Fatal("new export admission changed an export index or retained-artifact catalog")
 	}
+}
+
+// An import bound to another provider generation is refused on its own. It must
+// not keep the others out of the fence a deleting checkpoint freezes.
+func TestCheckpointDeletionFencesImportsAcrossProviderGenerations(t *testing.T) {
+	c, native, source, _ := suspendedSource(t)
+	cp := exportReady(t, c, native, newCheckpoint(t, c, source, false))
+	good := restoreRequest(t, c, source, cp)
+	workspace := &api.ExecutionWorkspace{}
+	if err := c.Get(t.Context(), kit.WorkspaceKey(good.Key), workspace); err != nil {
+		t.Fatal(err)
+	}
+	workspace.Name, workspace.UID, workspace.ResourceVersion, workspace.Annotations = "newgen", "newgen-uid", "", nil
+	other := *good.DeepCopy()
+	other.Key.Name, other.Key.WorkspaceUID, other.Runtime.PoolBinding.UID = workspace.Name, workspace.UID, "newgen-pool"
+	other.Revision, _ = sdk.WorkloadRevision(other)
+	workspace.Spec.Workload = &other
+	workspace.Spec.ProviderBinding.Generation++
+	workspace.Spec.CoreAdmission.ProviderBinding = workspace.Spec.ProviderBinding
+	if err := c.Create(t.Context(), workspace); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Delete(t.Context(), cp); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if _, err := checkpointController(c, native).Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cp)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ready(t, c, native, good)
 }

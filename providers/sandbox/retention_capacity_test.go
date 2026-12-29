@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -17,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -74,7 +76,7 @@ func anotherSandboxRequest(t *testing.T, c client.Client, request workspaceprovi
 
 func requireSandboxRunning(t *testing.T, c client.Client, request workspaceprovider.WorkloadRequest) {
 	t.Helper()
-	_, record, err := New(c).read(t.Context(), request.Key)
+	_, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +91,7 @@ func requireSandboxRunning(t *testing.T, c client.Client, request workspaceprovi
 
 func TestSandboxSuspendedCapacityZeroAndPendingOccupancy(t *testing.T) {
 	for _, limit := range []int32{0, 1} {
-		t.Run(string(rune('0'+limit)), func(t *testing.T) {
+		t.Run(fmt.Sprint(limit), func(t *testing.T) {
 			c, request := fixture(t, true)
 			request = cappedSandboxRequest(t, c, request, limit)
 			first := ready(t, c, request)
@@ -124,7 +126,7 @@ func TestSandboxResumeReleasesCapacityWithoutDeletingStorage(t *testing.T) {
 	request = cappedSandboxRequest(t, c, request, 1)
 	first := ready(t, c, request)
 	retired := suspended(t, c, request, first)
-	_, before, _ := New(c).read(t.Context(), request.Key)
+	_, before, _ := New(c).Read(t.Context(), request.Key)
 	other := anotherSandboxRequest(t, c, request, "other", "")
 	second := ready(t, c, other)
 	if _, err := New(c).SuspendInstance(t.Context(), other.Key, second.Identity, nil); err == nil {
@@ -135,7 +137,7 @@ func TestSandboxResumeReleasesCapacityWithoutDeletingStorage(t *testing.T) {
 		t.Fatal(err)
 	}
 	resumed := ready(t, c, next)
-	_, after, _ := New(c).read(t.Context(), next.Key)
+	_, after, _ := New(c).Read(t.Context(), next.Key)
 	if resumed.Identity.InstanceID == first.Identity.InstanceID || *after.Storage != *before.Storage {
 		t.Fatal("resume did not preserve storage with a new runtime instance")
 	}
@@ -173,12 +175,12 @@ func TestSandboxRetentionFreezesProfileAndBackfillsRunningLegacyJournal(t *testi
 			other := anotherSandboxRequest(t, c, request, "other", "")
 			second := ready(t, c, other)
 			if legacy {
-				cm, record, err := New(c).read(t.Context(), request.Key)
+				cm, record, err := New(c).Read(t.Context(), request.Key)
 				if err != nil {
 					t.Fatal(err)
 				}
 				record.RetentionResolved, record.MaxSuspended = false, nil
-				if err := New(c).save(t.Context(), cm, record); err != nil {
+				if err := New(c).Save(t.Context(), cm, record); err != nil {
 					t.Fatal(err)
 				}
 			} else {
@@ -306,7 +308,7 @@ func TestSandboxDelayedResumeReleasePreservesNewSuspension(t *testing.T) {
 	second := ready(t, c, other)
 	race := &retentionReleaseRace{Client: c}
 	race.duringRelease = func() error {
-		_, current, err := New(c).read(t.Context(), next.Key)
+		_, current, err := New(c).Read(t.Context(), next.Key)
 		if err != nil {
 			return err
 		}
@@ -353,12 +355,12 @@ func TestSandboxDeletedSuspendRetryDoesNotResolveMissingLegacyProfile(t *testing
 	first := ready(t, c, request)
 	suspended(t, c, request, first)
 	deleteSandboxAllocation(t, c, request, first.Identity)
-	cm, record, err := New(c).read(t.Context(), request.Key)
+	cm, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
 	record.RetentionResolved, record.MaxSuspended = false, nil
-	if err := New(c).save(t.Context(), cm, record); err != nil {
+	if err := New(c).Save(t.Context(), cm, record); err != nil {
 		t.Fatal(err)
 	}
 	profile := &profilev1alpha1.SandboxWorkspaceProfile{ObjectMeta: metav1.ObjectMeta{Namespace: request.Key.Namespace, Name: request.ParametersRef.Name}}
@@ -378,7 +380,7 @@ func TestSandboxMissingAndLegacyOccupancyFailClosedUntilCleanup(t *testing.T) {
 			request = cappedSandboxRequest(t, c, request, 1)
 			first := ready(t, c, request)
 			retired := suspended(t, c, request, first)
-			cm, record, err := New(c).read(t.Context(), request.Key)
+			cm, record, err := New(c).Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -388,7 +390,7 @@ func TestSandboxMissingAndLegacyOccupancyFailClosedUntilCleanup(t *testing.T) {
 			}
 			if legacy {
 				record.RetentionResolved, record.MaxSuspended, record.RetentionReservation = false, nil, nil
-				if err := New(c).save(t.Context(), cm, record); err != nil {
+				if err := New(c).Save(t.Context(), cm, record); err != nil {
 					t.Fatal(err)
 				}
 				var ledger retentionLedger
@@ -497,5 +499,83 @@ func TestSandboxCleanupReleasesReservationWhoseIntentResponseWasLost(t *testing.
 	deleteSandboxAllocation(t, c, request, first.Identity)
 	if _, err := New(c).SuspendInstance(t.Context(), other.Key, second.Identity, nil); err != nil {
 		t.Fatalf("completed deletion leaked an uncertain reservation: %v", err)
+	}
+}
+
+func TestSuspensionIgnoresAnotherClassesUnreadableJournal(t *testing.T) {
+	c, request := fixture(t, true)
+	request = cappedSandboxRequest(t, c, request, 1)
+	first := ready(t, c, request)
+	other := anotherSandboxRequest(t, c, request, "other", "another-class")
+	ready(t, c, other)
+	cm := &corev1.ConfigMap{}
+	if err := c.Get(t.Context(), New(c).Key(other.Key), cm); err != nil {
+		t.Fatal(err)
+	}
+	cm.Labels["example.com/added-by-policy"] = "true"
+	if err := c.Update(t.Context(), cm); err != nil {
+		t.Fatal(err)
+	}
+	suspended(t, c, request, first)
+}
+
+type failingLedgerClient struct {
+	client.Client
+	failures int
+}
+
+func (c *failingLedgerClient) Update(ctx context.Context, object client.Object, options ...client.UpdateOption) error {
+	if c.failures > 0 && strings.HasPrefix(object.GetName(), "sandbox-retention-") {
+		c.failures--
+		return errors.New("ledger write failed")
+	}
+	return c.Client.Update(ctx, object, options...)
+}
+
+// The tombstone is saved before the class slot is released. A pass that fails
+// between them must be finished by a later one, or the slot leaks for good.
+func TestDeletionRetriesSlotReleaseAfterTombstone(t *testing.T) {
+	c, request := fixture(t, true)
+	request = cappedSandboxRequest(t, c, request, 1)
+	stopped := suspended(t, c, request, ready(t, c, request))
+	workspace := &workspacev1alpha1.ExecutionWorkspace{}
+	name := types.NamespacedName{Namespace: request.Key.Namespace, Name: request.Key.Name}
+	if err := c.Get(t.Context(), name, workspace); err != nil {
+		t.Fatal(err)
+	}
+	workspace.Spec.DesiredState = workspacev1alpha1.ExecutionWorkspaceDesiredDeleted
+	workspace.Spec.Retirement = &workspacev1alpha1.WorkloadRetirement{Sequence: request.Sequence, Identity: stopped.Identity, Action: workspacev1alpha1.WorkloadRetirementDelete}
+	if err := c.Update(t.Context(), workspace); err != nil {
+		t.Fatal(err)
+	}
+	failing := &failingLedgerClient{Client: c, failures: 1}
+	failed := false
+	for range 25 {
+		_, err := (&ExecutionWorkspaceReconciler{Client: failing}).Reconcile(t.Context(), ctrl.Request{NamespacedName: name})
+		if _, err := (&simulatedLifecycle{New(c)}).tick(t.Context(), stopped, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Get(t.Context(), name, workspace); err != nil {
+			t.Fatal(err)
+		}
+		if err != nil {
+			failed = true
+			if workspaceprovider.ConditionIsTrue(workspace.Status.Conditions, string(workspacev1alpha1.ConditionWorkspaceFinalized)) {
+				t.Fatal("a failed slot release was published as finalized")
+			}
+		}
+		if workspaceprovider.ConditionIsTrue(workspace.Status.Conditions, string(workspacev1alpha1.ConditionWorkspaceFinalized)) {
+			break
+		}
+	}
+	if !failed || !workspaceprovider.ConditionIsTrue(workspace.Status.Conditions, string(workspacev1alpha1.ConditionWorkspaceFinalized)) {
+		t.Fatalf("deletion did not fail once and then finish: %#v", workspace.Status)
+	}
+	_, record, err := New(c).Read(t.Context(), request.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ledger, err := New(c).ledger(t.Context(), record); err != nil || len(ledger.Reservations) != 0 {
+		t.Fatalf("finalized workspace still holds a suspension slot: %#v, %v", ledger, err)
 	}
 }

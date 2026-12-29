@@ -12,6 +12,7 @@ import (
 
 	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
 	"github.com/orka-agents/orka-workspace/conformance"
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
 	profile "github.com/orka-agents/orka-workspace/providers/substrate/api/v1alpha1"
 	pb "github.com/orka-agents/orka-workspace/providers/substrate/nativepb"
 	sdk "github.com/orka-agents/orka-workspace/sdk"
@@ -25,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -631,7 +633,7 @@ func retired(t *testing.T, c client.Client, native *nativeFixture, request sdk.W
 func admit(c client.Client) conformance.AdmitRequest {
 	return func(ctx context.Context, request sdk.WorkloadRequest) error {
 		w := &api.ExecutionWorkspace{}
-		if err := c.Get(ctx, clientKey(request.Key), w); err != nil {
+		if err := c.Get(ctx, kit.WorkspaceKey(request.Key), w); err != nil {
 			return err
 		}
 		w.Spec.Workload = &request
@@ -673,7 +675,7 @@ func TestLostNativeResponsesRecoverSameLifetime(t *testing.T) {
 			if err == nil {
 				t.Fatal("expected lost response")
 			}
-			_, record, err := driver(c, native).read(t.Context(), request.Key)
+			_, record, err := driver(c, native).Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -716,7 +718,7 @@ func TestNativeJournalLossStopsAdmissionAndCleanup(t *testing.T) {
 	c, native, request := fixture(t, false)
 	first := ready(t, c, native, request)
 	cm := &corev1.ConfigMap{}
-	if err := c.Get(t.Context(), journalKey(request.Key), cm); err != nil {
+	if err := c.Get(t.Context(), format.Key(request.Key), cm); err != nil {
 		t.Fatal(err)
 	}
 	// Model forced journal loss after operator removal of provider protection.
@@ -731,7 +733,7 @@ func TestNativeJournalLossStopsAdmissionAndCleanup(t *testing.T) {
 		t.Fatal("journal loss recreated workload")
 	}
 	w := &api.ExecutionWorkspace{}
-	if err := c.Get(t.Context(), clientKey(request.Key), w); err != nil {
+	if err := c.Get(t.Context(), kit.WorkspaceKey(request.Key), w); err != nil {
 		t.Fatal(err)
 	}
 	w.Spec.DesiredState = api.ExecutionWorkspaceDesiredDeleted
@@ -744,7 +746,7 @@ func TestNativeJournalLossStopsAdmissionAndCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := &ExecutionWorkspaceReconciler{Client: c, Control: native, Config: Config{RouterEndpoint: fixtureRouter}}
-	if _, err := r.reconcileLifecycle(t.Context(), w); err == nil {
+	if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(w)}); err == nil {
 		t.Fatal("journal loss authorized deletion")
 	}
 	if len(native.actors) != 1 || native.deletes != 0 {
@@ -757,7 +759,7 @@ func TestStartupRejectsReplacedWorkerActorTemplateAndProcess(t *testing.T) {
 		t.Run(change, func(t *testing.T) {
 			c, native, request := fixture(t, false)
 			ready(t, c, native, request)
-			_, record, err := driver(c, native).read(t.Context(), request.Key)
+			_, record, err := driver(c, native).Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -844,7 +846,7 @@ func TestColdResumeRequiresTagProvenanceAndFreshBoot(t *testing.T) {
 			if err := admit(c)(t.Context(), next); err != nil {
 				t.Fatal(err)
 			}
-			_, record, err := driver(c, native).read(t.Context(), request.Key)
+			_, record, err := driver(c, native).Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -889,7 +891,7 @@ func TestRetirementRequiresCoreExactAuthorization(t *testing.T) {
 	c, native, request := fixture(t, false)
 	first := ready(t, c, native, request)
 	w := &api.ExecutionWorkspace{}
-	if err := c.Get(t.Context(), clientKey(request.Key), w); err != nil {
+	if err := c.Get(t.Context(), kit.WorkspaceKey(request.Key), w); err != nil {
 		t.Fatal(err)
 	}
 	w.Spec.DesiredState = api.ExecutionWorkspaceDesiredDeleted
@@ -902,14 +904,14 @@ func TestRetirementRequiresCoreExactAuthorization(t *testing.T) {
 	}
 	r := &ExecutionWorkspaceReconciler{Client: c, Control: native, Config: Config{RouterEndpoint: fixtureRouter}}
 	for _, auth := range []*api.WorkloadRetirement{nil, {Sequence: 1, Identity: sdk.InstanceIdentity{AllocationID: "foreign", InstanceID: first.Identity.InstanceID, RequestRevision: first.Identity.RequestRevision}, Action: api.WorkloadRetirementDelete}} {
-		if err := c.Get(t.Context(), clientKey(request.Key), w); err != nil {
+		if err := c.Get(t.Context(), kit.WorkspaceKey(request.Key), w); err != nil {
 			t.Fatal(err)
 		}
 		w.Spec.Retirement = auth
 		if err := c.Update(t.Context(), w); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := r.reconcileLifecycle(t.Context(), w); err != nil {
+		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(w)}); err != nil {
 			t.Fatal(err)
 		}
 		if native.deletes != 0 {
@@ -922,7 +924,7 @@ func TestReadyWorkspaceRetiresThroughSuspensionBeforeRollover(t *testing.T) {
 	c, native, request := fixture(t, true)
 	first := ready(t, c, native, request)
 	w := &api.ExecutionWorkspace{}
-	if err := c.Get(t.Context(), clientKey(request.Key), w); err != nil {
+	if err := c.Get(t.Context(), kit.WorkspaceKey(request.Key), w); err != nil {
 		t.Fatal(err)
 	}
 	w.Spec.Retirement = &api.WorkloadRetirement{Sequence: request.Sequence, Identity: first.Identity, Action: api.WorkloadRetirementSuspend}
@@ -935,13 +937,13 @@ func TestReadyWorkspaceRetiresThroughSuspensionBeforeRollover(t *testing.T) {
 	}
 	r := &ExecutionWorkspaceReconciler{Client: c, Control: native, Config: Config{RouterEndpoint: fixtureRouter}}
 	for range 12 {
-		if err := c.Get(t.Context(), clientKey(request.Key), w); err != nil {
+		if err := c.Get(t.Context(), kit.WorkspaceKey(request.Key), w); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := r.reconcileLifecycle(t.Context(), w); err != nil {
+		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(w)}); err != nil {
 			t.Fatal(err)
 		}
-		if err := c.Get(t.Context(), clientKey(request.Key), w); err != nil {
+		if err := c.Get(t.Context(), kit.WorkspaceKey(request.Key), w); err != nil {
 			t.Fatal(err)
 		}
 		if w.Status.Allocation != nil && w.Status.Allocation.State == sdk.AllocationStopped {
@@ -978,7 +980,7 @@ func TestReadyWorkspaceSuspendAuthorizationDeadline(t *testing.T) {
 			c, native, request := fixture(t, true)
 			first := ready(t, c, native, request)
 			w := &api.ExecutionWorkspace{}
-			if err := c.Get(t.Context(), clientKey(request.Key), w); err != nil {
+			if err := c.Get(t.Context(), kit.WorkspaceKey(request.Key), w); err != nil {
 				t.Fatal(err)
 			}
 			notAfter := metav1.NewTime(time.Now().Add(-time.Hour))
@@ -995,19 +997,19 @@ func TestReadyWorkspaceSuspendAuthorizationDeadline(t *testing.T) {
 			}
 			r := &ExecutionWorkspaceReconciler{Client: c, Control: native, Config: Config{RouterEndpoint: fixtureRouter}}
 			for i := range 12 {
-				if err := c.Get(t.Context(), clientKey(request.Key), w); err != nil {
+				if err := c.Get(t.Context(), kit.WorkspaceKey(request.Key), w); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := r.reconcileLifecycle(t.Context(), w); err != nil {
+				if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(w)}); err != nil {
 					t.Fatal(err)
 				}
 				if test.started && i == 0 {
-					_, record, err := driver(c, native).read(t.Context(), request.Key)
+					_, record, err := driver(c, native).Read(t.Context(), request.Key)
 					if err != nil || native.suspends != 1 || record.Pending == nil || !record.Pending.SuspendIssued || record.Observation.State == sdk.AllocationStopped {
 						t.Fatalf("suspension inside its window did not start and stay in progress: %v suspends=%d", err, native.suspends)
 					}
 					// Core narrows the window after the suspension started.
-					if err := c.Get(t.Context(), clientKey(request.Key), w); err != nil {
+					if err := c.Get(t.Context(), kit.WorkspaceKey(request.Key), w); err != nil {
 						t.Fatal(err)
 					}
 					expired := metav1.NewTime(time.Now().Add(-time.Hour))
@@ -1016,7 +1018,7 @@ func TestReadyWorkspaceSuspendAuthorizationDeadline(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				if err := c.Get(t.Context(), clientKey(request.Key), w); err != nil {
+				if err := c.Get(t.Context(), kit.WorkspaceKey(request.Key), w); err != nil {
 					t.Fatal(err)
 				}
 				if w.Status.Allocation != nil && w.Status.Allocation.State == sdk.AllocationStopped {
@@ -1038,7 +1040,7 @@ func TestReadyWorkspaceSuspendAuthorizationDeadline(t *testing.T) {
 			if allocation.RetainedData != nil || !exceeded || native.suspends != 0 || w.Status.State == api.ExecutionWorkspaceStateSuspended {
 				t.Fatalf("late authorization suspended or was not reported: %+v %+v suspends=%d state=%s", allocation, condition, native.suspends, w.Status.State)
 			}
-			_, record, err := driver(c, native).read(t.Context(), request.Key)
+			_, record, err := driver(c, native).Read(t.Context(), request.Key)
 			if err != nil || record.Operation != "stop" || record.Pending != nil {
 				t.Fatalf("late authorization journaled a suspension: %v %+v", err, record)
 			}
@@ -1058,7 +1060,7 @@ func TestClosedBootstrapUsesOnlyPersistedExactLifetime(t *testing.T) {
 	if observed.Identity != first.Identity || observed.State != sdk.AllocationReady {
 		t.Fatal("closed seeded bootstrap lost exact lifetime")
 	}
-	_, record, err := d.read(t.Context(), request.Key)
+	_, record, err := d.Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1171,7 +1173,7 @@ func TestSuspendedQuotaLossAndZeroCapacityFailBeforeMutation(t *testing.T) {
 				return
 			}
 			stopped := retired(t, c, native, request, first.Identity, true)
-			_, record, err := driver(c, native).read(t.Context(), request.Key)
+			_, record, err := driver(c, native).Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}

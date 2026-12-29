@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
+
 	workspacev1alpha1 "github.com/orka-agents/orka-workspace/api/v1alpha1"
 	workspaceprovider "github.com/orka-agents/orka-workspace/sdk"
 	corev1 "k8s.io/api/core/v1"
@@ -61,7 +63,7 @@ func TestRuntimePodLossFailsAndRetiresByStop(t *testing.T) {
 				}
 				provisioned := workspaceprovider.FindCondition(workspace.Status.Conditions, string(workspacev1alpha1.ConditionWorkspaceProvisioned))
 				if workspace.Status.State != workspacev1alpha1.ExecutionWorkspaceStateFailed || workspace.Status.Allocation == nil || workspace.Status.Allocation.Startup != nil ||
-					provisioned == nil || provisioned.Reason != instanceFailedReason || !strings.Contains(provisioned.Message, "uncertain work is never replayed") {
+					provisioned == nil || provisioned.Reason != kit.ReasonInstanceFailed || !strings.Contains(provisioned.Message, "uncertain work is never replayed") {
 					t.Fatalf("runtime Pod loss was not reported as a terminal failure: %#v", workspace.Status)
 				}
 			}
@@ -95,7 +97,7 @@ func TestRuntimePodLossFailsAndRetiresByStop(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			_, record, err := New(c).read(t.Context(), request.Key)
+			_, record, err := New(c).Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -133,7 +135,7 @@ func TestFailedStopNeverDeletesAForeignSameNamePod(t *testing.T) {
 	if _, err := New(c).Observe(t.Context(), request.Key); err == nil {
 		t.Fatal("a replaced exact Pod was observed as live")
 	}
-	if _, err := New(c).recordFailure(t.Context(), request.Key, &runtimeLostError{identity: first.Identity, reason: "runtime Pod was replaced"}); err != nil {
+	if _, err := New(c).RecordFailure(t.Context(), request.Key, &kit.LostError{Identity: first.Identity, Reason: "runtime Pod was replaced"}); err != nil {
 		t.Fatal(err)
 	}
 	for range 3 {

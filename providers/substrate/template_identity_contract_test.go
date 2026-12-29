@@ -69,7 +69,7 @@ func TestNativeExplicitRootIdentityAndUndeclaredPortsPreserveStartup(t *testing.
 				if err := sdk.ValidateStartup(request, observed); err != nil {
 					t.Fatal(err)
 				}
-				_, record, err := driver(c, native).read(t.Context(), request.Key)
+				_, record, err := driver(c, native).Read(t.Context(), request.Key)
 				if err != nil || record.TemplateSpec.Containers[0].WakeupProbe.HttpGet.Port != 80 || native.boots != 1 || !reflect.DeepEqual(&request, before) {
 					t.Fatalf("native identity/listener compilation changed admitted intent or replayed: %v", err)
 				}

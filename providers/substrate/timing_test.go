@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
+
 	sdk "github.com/orka-agents/orka-workspace/sdk"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -108,7 +110,7 @@ func retiredWith(t *testing.T, ctx context.Context, c client.Client, native *nat
 
 func journal(t *testing.T, c client.Client, native *nativeFixture, key sdk.AllocationKey) *journalRecord {
 	t.Helper()
-	_, record, err := driver(c, native).read(t.Context(), key)
+	_, record, err := driver(c, native).Read(t.Context(), key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,7 +297,7 @@ func TestLifecycleTimingSuspendAndResumeFromTag(t *testing.T) {
 	requireOnlyTimingFields(t, resumeEntry)
 
 	// The history archive keeps the predecessor's milestones.
-	_, history, err := driver(c, native).readAt(t.Context(), request.Key, historyKey(request.Key, request.Sequence))
+	_, history, err := driver(c, native).ReadAt(t.Context(), request.Key, format.HistoryKey(request.Key, request.Sequence), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -316,44 +318,44 @@ func TestLifecycleTimingJournalCompatibility(t *testing.T) {
 	logs := &timingLogs{}
 	ctx := logs.context(t)
 	readyWith(t, ctx, c, native, request)
-	key := journalKey(request.Key)
+	key := format.Key(request.Key)
 	cm := &corev1.ConfigMap{}
 	if err := c.Get(t.Context(), key, cm); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(cm.Data[journalDataKey], `"timing":{`) {
+	if !strings.Contains(cm.Data[kit.JournalDataKey], `"timing":{`) {
 		t.Fatal("new journal did not persist lifecycle timing")
 	}
 	// A journal written by this code passes every journal validation and
 	// decodes to exactly what was saved.
-	_, written, err := driver(c, native).read(t.Context(), request.Key)
+	_, written, err := driver(c, native).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := protectedJournalRecord(cm); err != nil {
+	if _, _, err := format.Decode(cm, nil); err != nil {
 		t.Fatalf("journal protection rejected a timed journal: %v", err)
 	}
 	if err := validateJournalRecord(written); err != nil {
 		t.Fatal(err)
 	}
-	encoded, err := encode(written)
+	encoded, err := json.Marshal(written)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if encoded != cm.Data[journalDataKey] {
+	if string(encoded) != cm.Data[kit.JournalDataKey] {
 		t.Fatal("timed journal does not round-trip byte for byte")
 	}
 	// Untimed records encode exactly as before.
 	untimed := *written
 	untimed.Timing = lifecycleTiming{}
-	if data, err := encode(&untimed); err != nil || strings.Contains(data, `"timing"`) {
+	if data, err := json.Marshal(&untimed); err != nil || strings.Contains(string(data), `"timing"`) {
 		t.Fatalf("untimed journal encodes a timing key: %v", err)
 	}
 
 	// A journal written before timing existed still decodes and keeps working;
 	// an already-Ready instance is never stamped or logged late.
 	var raw map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(cm.Data[journalDataKey]), &raw); err != nil {
+	if err := json.Unmarshal([]byte(cm.Data[kit.JournalDataKey]), &raw); err != nil {
 		t.Fatal(err)
 	}
 	delete(raw, "timing")
@@ -361,14 +363,14 @@ func TestLifecycleTimingJournalCompatibility(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cm.Data[journalDataKey] = string(legacy)
+	cm.Data[kit.JournalDataKey] = string(legacy)
 	if err := c.Update(t.Context(), cm); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Get(t.Context(), key, cm); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := protectedJournalRecord(cm); err != nil {
+	if _, _, err := format.Decode(cm, nil); err != nil {
 		t.Fatalf("journal protection rejected an untimed journal: %v", err)
 	}
 	old := journal(t, c, native, request.Key)
@@ -390,7 +392,7 @@ func TestLifecycleTimingPhasesNeedBothBounds(t *testing.T) {
 		value := metav1.NewMicroTime(base.Add(time.Duration(ms) * time.Millisecond))
 		return &value
 	}
-	record := &journalRecord{Request: sdk.WorkloadRequest{Sequence: 3, Key: sdk.AllocationKey{Namespace: "tenant", Name: "workspace"}}, Operation: "ensure", StartedAt: metav1.Time{Time: base}}
+	record := &journalRecord{Record: kit.Record{Request: sdk.WorkloadRequest{Sequence: 3, Key: sdk.AllocationKey{Namespace: "tenant", Name: "workspace"}}, Operation: "ensure"}, StartedAt: metav1.Time{Time: base}}
 	record.Timing = lifecycleTiming{AllocationStartedAt: at(0), WorkerPoolCreatedAt: at(40), ResumeIssuedAt: at(900), ChallengeObservedAt: at(1500), ReadyAt: at(1750)}
 	values := readyTimingValues(record)
 	got := map[string]any{}
@@ -414,7 +416,7 @@ func TestLifecycleTimingPhasesNeedBothBounds(t *testing.T) {
 	}
 
 	// A suspension journaled before timing falls back to the checkpoint's time.
-	stopped := &journalRecord{Request: record.Request, Operation: "suspend", Checkpoint: &checkpointRecord{CreatedAt: metav1.Time{Time: base.Add(3 * time.Second)}}}
+	stopped := &journalRecord{Record: kit.Record{Request: record.Request, Operation: "suspend"}, Checkpoint: &checkpointRecord{CreatedAt: metav1.Time{Time: base.Add(3 * time.Second)}}}
 	stopped.Timing = lifecycleTiming{RetirementStartedAt: at(0), SuspendIssuedAt: at(100), SuspendedObservedAt: at(2100), WorkerAbsentAt: at(5000), StoppedAt: at(5600)}
 	values = stoppedTimingValues(stopped)
 	got = map[string]any{}
@@ -456,9 +458,9 @@ func TestLifecycleTimingRecoveredCheckpointKeepsCatalogCompletion(t *testing.T) 
 	first := readyWith(t, ctx, c, native, request)
 	var lost *checkpointRecord
 	wrapped := interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{Update: func(ctx context.Context, inner client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-		if cm, ok := obj.(*corev1.ConfigMap); ok && lost == nil && cm.Data[journalDataKey] != "" {
+		if cm, ok := obj.(*corev1.ConfigMap); ok && lost == nil && cm.Data[kit.JournalDataKey] != "" {
 			var record journalRecord
-			if json.Unmarshal([]byte(cm.Data[journalDataKey]), &record) == nil && record.Checkpoint != nil {
+			if json.Unmarshal([]byte(cm.Data[kit.JournalDataKey]), &record) == nil && record.Checkpoint != nil {
 				lost = record.Checkpoint
 				return fmt.Errorf("lost journal save after catalog registration")
 			}

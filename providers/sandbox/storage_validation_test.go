@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
+
 	workspacev1alpha1 "github.com/orka-agents/orka-workspace/api/v1alpha1"
 	workspaceprovider "github.com/orka-agents/orka-workspace/sdk"
 	corev1 "k8s.io/api/core/v1"
@@ -31,7 +33,7 @@ func updateWorkspacePolicy(t *testing.T, c client.Client, request workspaceprovi
 
 func requireNoSandboxAllocation(t *testing.T, c client.Client, request workspaceprovider.WorkloadRequest) {
 	t.Helper()
-	if _, _, err := New(c).read(t.Context(), request.Key); !errors.Is(err, workspaceprovider.ErrNotFound) {
+	if _, _, err := New(c).Read(t.Context(), request.Key); !errors.Is(err, workspaceprovider.ErrNotFound) {
 		t.Fatalf("rejected policy created allocation intent: %v", err)
 	}
 	for _, list := range []client.ObjectList{&extv1beta1.SandboxClaimList{}, &extv1beta1.SandboxTemplateList{}, &extv1beta1.SandboxWarmPoolList{}, &sandboxv1beta1.SandboxList{}, &corev1.PodList{}, &corev1.PersistentVolumeClaimList{}, &corev1.ConfigMapList{}} {
@@ -169,7 +171,7 @@ func TestSandboxRechecksSuspensionPolicyBeforeNativeResume(t *testing.T) {
 	if _, err := New(c).EnsureAllocation(t.Context(), next); err == nil {
 		t.Fatal("non-session concrete workspace resumed retained storage")
 	}
-	_, record, err := New(c).read(t.Context(), request.Key)
+	_, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,15 +186,15 @@ func TestSandboxMalformedDurableJournalFailsClosedWithoutPanic(t *testing.T) {
 		t.Run(capacity, func(t *testing.T) {
 			c, request := fixture(t, true)
 			first := ready(t, c, request)
-			cm, record, err := New(c).read(t.Context(), request.Key)
+			cm, record, err := New(c).Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
 			record.Volume.Capacity = capacity
-			if err := New(c).save(t.Context(), cm, record); err != nil {
+			if err := New(c).Save(t.Context(), cm, record); err != nil {
 				t.Fatal(err)
 			}
-			corruptData, corruptVersion := cm.Data[journalDataKey], cm.ResourceVersion
+			corruptData, corruptVersion := cm.Data[kit.JournalDataKey], cm.ResourceVersion
 			policy := workspacev1alpha1.ExecutionWorkspaceDeletionPolicy{ProviderResources: workspacev1alpha1.WorkspaceDeletionActionDelete, PersistentVolumes: workspacev1alpha1.WorkspaceDeletionActionDelete, Checkpoints: workspacev1alpha1.WorkspaceDeletionActionDelete}
 			for _, operation := range []struct {
 				name string
@@ -221,7 +223,7 @@ func TestSandboxMalformedDurableJournalFailsClosedWithoutPanic(t *testing.T) {
 				})
 			}
 			stored := &corev1.ConfigMap{}
-			if err := c.Get(t.Context(), client.ObjectKeyFromObject(cm), stored); err != nil || stored.Data[journalDataKey] != corruptData || stored.ResourceVersion != corruptVersion {
+			if err := c.Get(t.Context(), client.ObjectKeyFromObject(cm), stored); err != nil || stored.Data[kit.JournalDataKey] != corruptData || stored.ResourceVersion != corruptVersion {
 				t.Fatalf("failed operations changed the corrupt recovery journal: %v", err)
 			}
 			sb := &sandboxv1beta1.Sandbox{}

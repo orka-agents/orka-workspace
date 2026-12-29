@@ -4,610 +4,554 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
 	"time"
 
-	workspacev1alpha1 "github.com/orka-agents/orka-workspace/api/v1alpha1"
-	workspaceprovider "github.com/orka-agents/orka-workspace/sdk"
+	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
+	sdk "github.com/orka-agents/orka-workspace/sdk"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/util/retry"
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
 	extv1beta1 "sigs.k8s.io/agent-sandbox/extensions/api/v1beta1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-func (d *Lifecycle) StopInstance(ctx context.Context, key workspaceprovider.AllocationKey, identity workspaceprovider.InstanceIdentity) (workspaceprovider.AllocationObservation, error) {
-	return d.retire(ctx, key, identity, false, nil)
-}
-
-func (d *Lifecycle) SuspendInstance(ctx context.Context, key workspaceprovider.AllocationKey, identity workspaceprovider.InstanceIdentity, notAfter *metav1.Time) (workspaceprovider.AllocationObservation, error) {
-	return d.retire(ctx, key, identity, true, notAfter)
-}
-
-func (d *Lifecycle) retire(ctx context.Context, key workspaceprovider.AllocationKey, identity workspaceprovider.InstanceIdentity, suspend bool, notAfter *metav1.Time) (workspaceprovider.AllocationObservation, error) {
-	var observed workspaceprovider.AllocationObservation
-	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-		cm, record, err := d.read(ctx, key)
-		if err != nil {
+// StopInstance implements sdk.Lifecycle.
+func (d *Lifecycle) StopInstance(ctx context.Context, key sdk.AllocationKey, identity sdk.InstanceIdentity) (sdk.AllocationObservation, error) {
+	return d.Update(ctx, key, identity, func(cm *corev1.ConfigMap, record *journalRecord) error {
+		if record.Observation.State == sdk.AllocationDeleted {
+			return validateRuntimeVolumes(record.Request.Runtime)
+		}
+		if err := d.Require(ctx, cm, record); err != nil {
 			return err
 		}
-		if record.Observation.Identity != identity {
-			return workspaceprovider.ErrStaleIdentity
-		}
-		if err := d.requireJournal(ctx, cm, record); err != nil {
-			return err
-		}
-		if record.Observation.State == workspaceprovider.AllocationDeleted {
-			if err := validateRuntimeVolumes(record.Request.Runtime); err != nil {
-				return err
-			}
-			observed = record.Observation
+		if record.Observation.State == sdk.AllocationStopped {
 			return nil
 		}
-		observed = record.Observation
-		if suspend && record.Failure != "" {
-			return fmt.Errorf("a failed runtime Pod has no data to suspend; Stop retires it")
-		}
-		// Past the authorization's deadline a suspension that has not reached
-		// the Sandbox never starts; the caller stops the exact instance
-		// instead. This runs before suspension-only validation, which must not
-		// block that Stop. The journal save below uses optimistic concurrency,
-		// and the Sandbox update that issues the suspension rechecks the
-		// deadline.
-		if suspend && workspaceprovider.SuspendDeadlineExceeded(notAfter, time.Now()) {
-			issued, err := d.suspensionIssued(ctx, record)
-			if err != nil {
-				return err
-			}
-			if !issued {
-				return workspaceprovider.ErrSuspendDeadlineExceeded
-			}
-		}
-		if suspend {
-			if err := d.resolveRetention(ctx, record); err != nil {
-				return err
-			}
-			if err := d.validateWorkspaceLifecycle(ctx, record, true); err != nil {
-				return err
-			}
-			if record.Operation == "suspend" {
-				if err := d.verifySuspendedReservation(ctx, cm, record); err != nil {
-					return err
-				}
-			}
-		}
-		if observed.State == workspaceprovider.AllocationStopped {
-			if suspend && observed.RetainedData == nil {
-				return workspaceprovider.ErrRequestConflict
-			}
-			return nil
-		}
-		if record.Operation == "delete" {
-			return workspaceprovider.ErrRequestConflict
-		}
-		if suspend && record.Volume == nil {
-			return fmt.Errorf("Sandbox profile does not permit data-only suspension")
-		}
-		operation := "stop"
-		if suspend {
-			operation = "suspend"
-		}
-		if record.Operation != "ensure" && record.Operation != operation && !(record.Operation == "suspend" && !suspend) {
-			return workspaceprovider.ErrRequestConflict
+		if record.Operation == kit.OperationDelete {
+			return sdk.ErrRequestConflict
 		}
 		if err := d.recoverIssued(ctx, cm, record); err != nil {
 			return err
 		}
-		sb, err := d.readSandbox(ctx, record, suspend)
-		if err != nil && !apierrors.IsNotFound(err) {
+		sb, err := d.readSandbox(ctx, record, false)
+		if client.IgnoreNotFound(err) != nil {
 			return err
 		}
-		if suspend && apierrors.IsNotFound(err) {
-			return fmt.Errorf("cannot suspend a missing Sandbox")
+		if sb != nil {
+			record.Sandbox = objectReference{Name: sb.Name, UID: sb.UID}
+			if err := d.identifyPod(ctx, record, sb); err != nil {
+				return err
+			}
+		}
+		if err := d.journalRetirement(ctx, cm, record, kit.OperationStop); err != nil {
+			return err
+		}
+		if sb == nil {
+			err = d.stopUnmaterialized(ctx, record)
+		} else {
+			err = d.stopSandbox(ctx, record, sb)
+		}
+		if err != nil {
+			return err
+		}
+		record.Observation.State = sdk.AllocationStopped
+		return d.Save(ctx, cm, record)
+	})
+}
+
+// SuspendInstance implements sdk.SuspensionController. The suspension starts
+// with the Sandbox update that issues it.
+func (d *Lifecycle) SuspendInstance(ctx context.Context, key sdk.AllocationKey, identity sdk.InstanceIdentity, notAfter *metav1.Time) (sdk.AllocationObservation, error) {
+	return d.Update(ctx, key, identity, func(cm *corev1.ConfigMap, record *journalRecord) error {
+		if record.Observation.State == sdk.AllocationDeleted {
+			return validateRuntimeVolumes(record.Request.Runtime)
+		}
+		if err := d.Require(ctx, cm, record); err != nil {
+			return err
+		}
+		if err := d.verifySuspension(ctx, cm, record, notAfter); err != nil || record.Observation.State == sdk.AllocationStopped {
+			return err
+		}
+		if err := d.recoverIssued(ctx, cm, record); err != nil {
+			return err
+		}
+		sb, err := d.sandbox(ctx, record)
+		if err != nil {
+			return fmt.Errorf("cannot suspend an unverified Sandbox: %w", err)
+		}
+		record.Sandbox = objectReference{Name: sb.Name, UID: sb.UID}
+		pod, err := d.pod(ctx, record, sb)
+		if client.IgnoreNotFound(err) != nil {
+			return err
 		}
 		if err == nil {
-			if record.Sandbox.UID == "" {
-				record.Sandbox = objectReference{Name: sb.Name, UID: sb.UID}
-			}
-			pod, podErr := d.pod(ctx, record, sb)
-			if podErr != nil && !apierrors.IsNotFound(podErr) {
-				if suspend || record.Pod == nil || !errors.Is(podErr, workspaceprovider.ErrStaleIdentity) {
-					return podErr
-				}
-				// A failed instance's exact Pod is already lost; suspending its
-				// Sandbox retires any upstream replacement below.
-				if record.Failure == "" {
-					// Metadata loss permits cleanup only when the separately journaled
-					// Pod still has its exact UID, before the upstream producer changes.
-					exact, err := d.journaledPod(ctx, record)
-					if err != nil {
-						return err
-					}
-					var pods corev1.PodList
-					if err := d.client.List(ctx, &pods, client.InNamespace(record.Namespace)); err != nil {
-						return err
-					}
-					for _, candidate := range pods.Items {
-						if candidate.UID != exact.UID && metav1.IsControlledBy(&candidate, sb) {
-							return workspaceprovider.ErrStaleIdentity
-						}
-					}
-				}
-			}
-			if podErr == nil && record.Pod == nil {
-				record.Pod = &workspaceprovider.PodReference{Namespace: pod.Namespace, Name: pod.Name, UID: pod.UID}
-			}
-			if suspend {
-				if err := attestBlueprint(record, sb); err != nil {
-					return err
-				}
-				if record.Pod == nil {
-					return fmt.Errorf("data suspension requires an observed exact runtime Pod")
-				}
-				record.Storage, err = d.verifyStorage(ctx, record, sb)
-				if err != nil {
-					return err
-				}
-			}
+			record.Pod = podReference(pod)
 		}
-		if suspend {
-			if err := d.reserveSuspended(ctx, cm, record); err != nil {
-				return err
-			}
-		}
-		record.Operation = operation
-		record.Observation = pendingObservation(record)
-		if err := d.save(ctx, cm, record); err != nil {
+		if err := attestBlueprint(record, sb); err != nil {
 			return err
 		}
-		if sb != nil && sb.UID != "" {
-			marker := strconv.FormatInt(record.Request.Sequence, 10) + ":" + operation
-			if sb.Spec.OperatingMode != sandboxv1beta1.SandboxOperatingModeSuspended || sb.Annotations[nativeOperationAnnotation] != marker {
-				// The backend suspension starts with this update. A journaled
-				// intent not yet issued here never issues after the deadline;
-				// the caller's exact Stop supersedes it.
-				if suspend && workspaceprovider.SuspendDeadlineExceeded(notAfter, time.Now()) {
-					return workspaceprovider.ErrSuspendDeadlineExceeded
-				}
-				sb.Spec.OperatingMode = sandboxv1beta1.SandboxOperatingModeSuspended
-				if sb.Annotations == nil {
-					sb.Annotations = map[string]string{}
-				}
-				sb.Annotations[nativeOperationAnnotation] = marker
-				if err := d.client.Update(ctx, sb); err != nil {
-					return err
-				}
-				observed = record.Observation
-				return nil
-			}
-			if !suspend {
-				if record.Failure != "" {
-					// Wait for the suspended Sandbox to retire a replacement Pod
-					// under the journaled name rather than treating it as the
-					// journaled one.
-					if _, err := d.journaledPod(ctx, record); errors.Is(err, workspaceprovider.ErrStaleIdentity) {
-						observed = record.Observation
-						return nil
-					}
-				}
-				gone, err := d.stopJournaledPod(ctx, record)
-				if err != nil {
-					return err
-				}
-				if !gone {
-					observed = record.Observation
-					return nil
-				}
-			}
-			if err := d.confirmSuspended(ctx, record, sb); err != nil {
-				if err == workspaceprovider.ErrInstanceRunning {
-					observed = record.Observation
-					return nil
-				}
-				return err
-			}
-		} else {
-			// A claim without a Sandbox can still have a pending upstream create.
-			// Foreground claim deletion closes that producer before absence counts.
-			gone, err := d.deleteObject(ctx, record.Namespace, record.Claim, &extv1beta1.SandboxClaim{})
-			if err != nil {
-				return err
-			}
-			if !gone {
-				observed = record.Observation
-				return nil
-			}
-			gone, err = d.stopJournaledPod(ctx, record)
-			if err != nil {
-				return err
-			}
-			if !gone {
-				observed = record.Observation
-				return nil
-			}
-			for _, object := range []client.Object{&sandboxv1beta1.Sandbox{}, &corev1.Pod{}} {
-				err := d.client.Get(ctx, types.NamespacedName{Namespace: record.Namespace, Name: record.Claim.Name}, object)
-				if err == nil {
-					return fmt.Errorf("native materialization appeared during claim retirement")
-				}
-				if !apierrors.IsNotFound(err) {
-					return err
-				}
-			}
+		if record.Pod == nil {
+			return fmt.Errorf("data suspension requires an observed exact runtime Pod")
 		}
-		record.Observation.State = workspaceprovider.AllocationStopped
-		if suspend {
-			record.Observation.RetainedData = retainedData(record)
-		}
-		if err := d.save(ctx, cm, record); err != nil {
+		if record.Storage, err = d.verifyStorage(ctx, record, sb); err != nil {
 			return err
 		}
-		observed = record.Observation
-		return nil
+		if err := d.reserveSuspended(ctx, cm, record); err != nil {
+			return err
+		}
+		if err := d.journalRetirement(ctx, cm, record, kit.OperationSuspend); err != nil {
+			return err
+		}
+		if err := d.quiesce(ctx, record, sb, notAfter); err != nil {
+			return err
+		}
+		record.Observation.State = sdk.AllocationStopped
+		if record.Observation.RetainedData, err = retainedData(record); err != nil {
+			return err
+		}
+		return d.Save(ctx, cm, record)
 	})
-	return observed, err
+}
+
+// verifySuspension decides whether a suspension may start or continue. Past
+// the authorization's deadline one that has not reached the Sandbox never
+// starts. That check precedes suspension-only validation, which must not
+// block the caller's fallback Stop.
+func (d *Lifecycle) verifySuspension(ctx context.Context, cm *corev1.ConfigMap, record *journalRecord, notAfter *metav1.Time) error {
+	if record.Failure != "" {
+		return fmt.Errorf("a failed runtime Pod has no data to suspend; Stop retires it")
+	}
+	if sdk.SuspendDeadlineExceeded(notAfter, time.Now()) {
+		issued, err := d.suspensionIssued(ctx, record)
+		if err != nil {
+			return err
+		}
+		if !issued {
+			return sdk.ErrSuspendDeadlineExceeded
+		}
+	}
+	if err := d.verifySuspendable(ctx, record); err != nil {
+		return err
+	}
+	if record.Operation == kit.OperationSuspend {
+		if err := d.verifySuspendedReservation(ctx, cm, record); err != nil {
+			return err
+		}
+	}
+	stopped := record.Observation.State == sdk.AllocationStopped
+	switch {
+	case stopped && record.Observation.RetainedData != nil:
+		return nil
+	case record.Volume == nil && !stopped:
+		return fmt.Errorf("Sandbox profile does not permit data-only suspension")
+	case stopped || !record.Live() && record.Operation != kit.OperationSuspend:
+		return sdk.ErrRequestConflict
+	default:
+		return nil
+	}
+}
+
+func (d *Lifecycle) journalRetirement(ctx context.Context, cm *corev1.ConfigMap, record *journalRecord, operation kit.Operation) error {
+	record.Operation = operation
+	record.Observation = record.Withdrawn()
+	return d.Save(ctx, cm, record)
+}
+
+// identifyPod binds the exact Pod a Stop must terminate. Metadata loss permits
+// cleanup only while the separately journaled Pod still has its exact UID and
+// the Sandbox controls no other. A failed instance's Pod is already lost;
+// suspending its Sandbox retires any upstream replacement.
+func (d *Lifecycle) identifyPod(ctx context.Context, record *journalRecord, sb *sandboxv1beta1.Sandbox) error {
+	pod, err := d.pod(ctx, record, sb)
+	switch {
+	case err == nil && record.Pod == nil:
+		record.Pod = podReference(pod)
+		return nil
+	case client.IgnoreNotFound(err) == nil || record.Pod != nil && record.Failure != "" && errors.Is(err, sdk.ErrStaleIdentity):
+		return nil
+	case record.Pod == nil || !errors.Is(err, sdk.ErrStaleIdentity):
+		return err
+	}
+	exact, err := d.journaledPod(ctx, record)
+	if err != nil {
+		return err
+	}
+	pods := &corev1.PodList{}
+	if err := d.Client.List(ctx, pods, client.InNamespace(record.Namespace)); err != nil {
+		return err
+	}
+	for _, candidate := range pods.Items {
+		if candidate.UID != exact.UID && metav1.IsControlledBy(&candidate, sb) {
+			return sdk.ErrStaleIdentity
+		}
+	}
+	return nil
+}
+
+func (d *Lifecycle) stopSandbox(ctx context.Context, record *journalRecord, sb *sandboxv1beta1.Sandbox) error {
+	if err := d.issueSuspended(ctx, record, sb, nil); err != nil {
+		return err
+	}
+	if _, err := d.journaledPod(ctx, record); record.Failure != "" && errors.Is(err, sdk.ErrStaleIdentity) {
+		// Wait for the suspended Sandbox to retire a replacement Pod under the
+		// journaled name rather than treating it as the journaled one.
+		return kit.ErrPending
+	}
+	if err := d.stopJournaledPod(ctx, record); err != nil {
+		return err
+	}
+	return d.awaitSuspended(ctx, record, sb)
+}
+
+// stopUnmaterialized closes the claim, which can still have a pending upstream
+// create, before absence of its Sandbox and Pod counts.
+func (d *Lifecycle) stopUnmaterialized(ctx context.Context, record *journalRecord) error {
+	return kit.Run(ctx,
+		func(ctx context.Context) error {
+			return d.deleteObject(ctx, record, record.Claim, &extv1beta1.SandboxClaim{}, metav1.DeletePropagationForeground)
+		},
+		func(ctx context.Context) error { return d.stopJournaledPod(ctx, record) },
+		func(ctx context.Context) error { return d.verifyUnmaterialized(ctx, record) },
+	)
+}
+
+func (d *Lifecycle) verifyUnmaterialized(ctx context.Context, record *journalRecord) error {
+	return d.verifyAbsent(ctx, record.key(record.Claim.Name), &sandboxv1beta1.Sandbox{}, &corev1.Pod{})
+}
+
+// verifyAbsent requires that no object of any given kind has a name.
+func (d *Lifecycle) verifyAbsent(ctx context.Context, key types.NamespacedName, objects ...client.Object) error {
+	for _, object := range objects {
+		if err := d.Client.Get(ctx, key, object); !apierrors.IsNotFound(err) {
+			return runningUnless(err)
+		}
+	}
+	return nil
+}
+
+func (d *Lifecycle) quiesce(ctx context.Context, record *journalRecord, sb *sandboxv1beta1.Sandbox, notAfter *metav1.Time) error {
+	if err := d.issueSuspended(ctx, record, sb, notAfter); err != nil {
+		return err
+	}
+	return d.awaitSuspended(ctx, record, sb)
+}
+
+func (d *Lifecycle) awaitSuspended(ctx context.Context, record *journalRecord, sb *sandboxv1beta1.Sandbox) error {
+	err := d.confirmSuspended(ctx, record, sb)
+	if errors.Is(err, sdk.ErrInstanceRunning) {
+		return kit.ErrPending
+	}
+	return err
+}
+
+func issuedSuspended(record *journalRecord, sb *sandboxv1beta1.Sandbox) bool {
+	return sb.Spec.OperatingMode == sandboxv1beta1.SandboxOperatingModeSuspended && sb.Annotations[nativeOperationAnnotation] == operationMarker(record)
+}
+
+// issueSuspended stops the Sandbox under this operation's marker. A journaled
+// suspension not yet issued here never issues after its deadline; the
+// caller's exact Stop supersedes it.
+func (d *Lifecycle) issueSuspended(ctx context.Context, record *journalRecord, sb *sandboxv1beta1.Sandbox, notAfter *metav1.Time) error {
+	if issuedSuspended(record, sb) {
+		return nil
+	}
+	if sdk.SuspendDeadlineExceeded(notAfter, time.Now()) {
+		return sdk.ErrSuspendDeadlineExceeded
+	}
+	sb.Spec.OperatingMode = sandboxv1beta1.SandboxOperatingModeSuspended
+	metav1.SetMetaDataAnnotation(&sb.ObjectMeta, nativeOperationAnnotation, operationMarker(record))
+	if err := d.Client.Update(ctx, sb); err != nil {
+		return err
+	}
+	return kit.ErrPending
 }
 
 // suspensionIssued reports whether this sequence's journaled suspension
 // reached the Sandbox, which is when it starts.
 func (d *Lifecycle) suspensionIssued(ctx context.Context, record *journalRecord) (bool, error) {
-	if record.Operation != "suspend" {
+	if record.Operation != kit.OperationSuspend {
 		return false, nil
 	}
 	sb, err := d.readSandbox(ctx, record, false)
-	if apierrors.IsNotFound(err) {
-		return false, nil
-	}
 	if err != nil {
-		return false, err
+		return false, client.IgnoreNotFound(err)
 	}
-	return sb.Spec.OperatingMode == sandboxv1beta1.SandboxOperatingModeSuspended &&
-		sb.Annotations[nativeOperationAnnotation] == strconv.FormatInt(record.Request.Sequence, 10)+":suspend", nil
+	return issuedSuspended(record, sb), nil
 }
 
-// Stop uses the committed Pod UID even if ownership metadata has drifted. The
-// upstream producer must already be suspended or deleted before this call.
-// Suspension keeps its stricter ownership and storage checks.
-func (d *Lifecycle) stopJournaledPod(ctx context.Context, record *journalRecord) (bool, error) {
+// stopJournaledPod uses the committed Pod UID even if ownership metadata has
+// drifted. The upstream producer must already be suspended or deleted.
+func (d *Lifecycle) stopJournaledPod(ctx context.Context, record *journalRecord) error {
 	if record.Pod == nil {
-		return true, nil
+		return nil
 	}
 	pod, err := d.journaledPod(ctx, record)
 	if err != nil {
-		if apierrors.IsNotFound(err) {
-			return true, nil
-		}
-		return false, err
+		return client.IgnoreNotFound(err)
 	}
-	if pod.DeletionTimestamp == nil {
-		version := pod.ResourceVersion
-		if err := d.client.Delete(ctx, pod, &client.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &record.Pod.UID, ResourceVersion: &version}}); err != nil && !apierrors.IsNotFound(err) {
-			return false, err
-		}
-	}
-	return false, nil
+	return d.deleteExact(ctx, pod, metav1.DeletePropagationBackground)
 }
 
 func (d *Lifecycle) journaledPod(ctx context.Context, record *journalRecord) (*corev1.Pod, error) {
 	ref := record.Pod
 	if ref == nil || ref.Namespace != record.Namespace || ref.Name == "" || ref.UID == "" {
-		return nil, workspaceprovider.ErrStaleIdentity
+		return nil, sdk.ErrStaleIdentity
 	}
 	pod := &corev1.Pod{}
-	if err := d.client.Get(ctx, types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, pod); err != nil {
+	if err := d.Client.Get(ctx, types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, pod); err != nil {
 		return nil, err
 	}
 	if pod.UID != ref.UID {
-		return nil, workspaceprovider.ErrStaleIdentity
+		return nil, sdk.ErrStaleIdentity
 	}
 	return pod, nil
 }
 
+// recoverIssued resolves creates whose response or UID save was lost.
 func (d *Lifecycle) recoverIssued(ctx context.Context, cm *corev1.ConfigMap, record *journalRecord) error {
-	if record.Anchor.CreateIssued && record.Anchor.UID == "" {
-		if err := d.ensureAnchor(ctx, cm, record); err != nil {
-			return err
-		}
-	}
-	for _, entry := range []struct {
-		ref    *objectReference
-		object client.Object
-	}{
-		{&record.Template, &extv1beta1.SandboxTemplate{}}, {&record.WarmPool, &extv1beta1.SandboxWarmPool{}}, {&record.Claim, &extv1beta1.SandboxClaim{}},
-	} {
-		if !entry.ref.CreateIssued || entry.ref.UID != "" {
+	for _, native := range natives(cm, record) {
+		if !native.ref.CreateIssued || native.ref.UID != "" {
 			continue
 		}
-		if err := d.client.Get(ctx, types.NamespacedName{Namespace: record.Namespace, Name: entry.ref.Name}, entry.object); err != nil {
+		object := kit.Empty(native.desired)
+		if err := d.Client.Get(ctx, client.ObjectKeyFromObject(native.desired), object); err != nil {
 			return fmt.Errorf("native creation outcome remains unresolved: %w", err)
 		}
-		if !nativeOwned(entry.object, record, *entry.ref) {
-			return workspaceprovider.ErrStaleIdentity
+		if !owned(object, native.desired, *native.ref) {
+			return sdk.ErrStaleIdentity
 		}
-		entry.ref.UID = entry.object.GetUID()
-		if err := d.save(ctx, cm, record); err != nil {
+		native.ref.UID = object.GetUID()
+		if err := d.Save(ctx, cm, record); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func deletedDisposition(hasVolume bool) *workspacev1alpha1.ExecutionWorkspaceDisposition {
-	persistent := workspacev1alpha1.DispositionNotApplicable
+func deletedDisposition(hasVolume bool) *api.ExecutionWorkspaceDisposition {
+	data := api.DispositionNotApplicable
 	if hasVolume {
-		persistent = workspacev1alpha1.DispositionDeleted
+		data = api.DispositionDeleted
 	}
-	return &workspacev1alpha1.ExecutionWorkspaceDisposition{Compute: workspacev1alpha1.DispositionDeleted, AccessCredentials: workspacev1alpha1.DispositionNotApplicable, EphemeralSecrets: workspacev1alpha1.DispositionNotApplicable, WorkspaceData: persistent, PersistentVolumes: persistent, Checkpoints: workspacev1alpha1.DispositionNotApplicable, ProviderResources: workspacev1alpha1.DispositionDeleted}
+	return &api.ExecutionWorkspaceDisposition{
+		Compute: api.DispositionDeleted, ProviderResources: api.DispositionDeleted, WorkspaceData: data, PersistentVolumes: data,
+		AccessCredentials: api.DispositionNotApplicable, EphemeralSecrets: api.DispositionNotApplicable, Checkpoints: api.DispositionNotApplicable,
+	}
 }
 
-func (d *Lifecycle) DeleteAllocation(ctx context.Context, key workspaceprovider.AllocationKey, identity workspaceprovider.InstanceIdentity, policy workspacev1alpha1.ExecutionWorkspaceDeletionPolicy) (workspaceprovider.AllocationObservation, error) {
+// DeleteAllocation implements sdk.Lifecycle.
+func (d *Lifecycle) DeleteAllocation(ctx context.Context, key sdk.AllocationKey, identity sdk.InstanceIdentity, policy api.ExecutionWorkspaceDeletionPolicy) (sdk.AllocationObservation, error) {
 	if err := validateDeletionPolicy(policy); err != nil {
-		return workspaceprovider.AllocationObservation{}, err
+		return sdk.AllocationObservation{}, err
 	}
-	var observed workspaceprovider.AllocationObservation
-	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-		cm, record, err := d.read(ctx, key)
-		if err != nil {
+	return d.Update(ctx, key, identity, func(cm *corev1.ConfigMap, record *journalRecord) error {
+		if err := record.AcceptsPolicy(policy); err != nil {
 			return err
 		}
-		if record.Observation.Identity != identity {
-			return workspaceprovider.ErrStaleIdentity
-		}
-		if err := d.requireJournal(ctx, cm, record); err != nil {
-			return err
-		}
-		if record.Observation.State == workspaceprovider.AllocationDeleted {
+		if record.Observation.State == sdk.AllocationDeleted {
+			if record.DeletionPolicy == nil {
+				return sdk.ErrRequestConflict
+			}
 			if err := validateRuntimeVolumes(record.Request.Runtime); err != nil {
 				return err
 			}
-			observed = record.Observation
-			if record.DeletionPolicy == nil || *record.DeletionPolicy != policy {
-				return workspaceprovider.ErrRequestConflict
-			}
-			return d.releaseSuspended(ctx, cm, record)
-		}
-		observed = record.Observation
-		if observed.State != workspaceprovider.AllocationStopped {
-			return workspaceprovider.ErrInstanceRunning
-		}
-		if record.DeletionPolicy != nil && *record.DeletionPolicy != policy {
-			return workspaceprovider.ErrRequestConflict
-		}
-		if err := d.verifyCleanupDescendants(ctx, record); err != nil {
-			return err
-		}
-		record.Operation = "delete"
-		record.DeletionPolicy = &policy
-		if err := d.captureCleanupStorage(ctx, record); err != nil {
-			return err
-		}
-		if err := d.save(ctx, cm, record); err != nil {
-			return err
-		}
-		// Close both producers without cascading into replacement descendants.
-		// Delete the journaled Sandbox, Pod, and PVC by their own UID/RV fences.
-		gone, err := d.deleteObject(ctx, record.Namespace, record.Claim, &extv1beta1.SandboxClaim{}, metav1.DeletePropagationOrphan)
-		if err != nil || !gone {
-			return err
-		}
-		sandboxRef := record.Sandbox
-		if sandboxRef.Name == "" {
-			sandboxRef.Name = record.Claim.Name
-		}
-		gone, err = d.deleteObject(ctx, record.Namespace, sandboxRef, &sandboxv1beta1.Sandbox{}, metav1.DeletePropagationOrphan)
-		if err != nil || !gone {
-			return err
-		}
-		gone, err = d.stopJournaledPod(ctx, record)
-		if err != nil || !gone {
-			return err
-		}
-		if record.Storage != nil {
-			gone, err = d.deleteObject(ctx, record.Namespace, objectReference{Name: record.Storage.ClaimName, UID: record.Storage.ClaimUID}, &corev1.PersistentVolumeClaim{})
-			if err != nil || !gone {
-				return err
-			}
-			// Dynamic provisioner deletion owns the backing volume. Do not bypass
-			// its finalizers or report data deletion while the exact PV remains.
-			if record.Storage.VolumeName != "" {
-				pv := &corev1.PersistentVolume{}
-				err := d.client.Get(ctx, types.NamespacedName{Name: record.Storage.VolumeName}, pv)
-				if err == nil {
-					if pv.UID != record.Storage.VolumeUID {
-						return workspaceprovider.ErrStaleIdentity
-					}
-					return nil
-				}
-				if !apierrors.IsNotFound(err) {
+			if record.RetentionReservation != nil {
+				// Releasing it also writes this journal.
+				if err := d.Require(ctx, cm, record); err != nil {
 					return err
 				}
 			}
+			return d.releaseSuspended(ctx, cm, record)
 		}
-		if record.Volume != nil {
-			// Provisioning may race cancellation before the first Pod is ready.
-			// A PV created after the last PVC read still prevents data closeout.
-			var volumes corev1.PersistentVolumeList
-			if err := d.client.List(ctx, &volumes); err != nil {
-				return err
-			}
-			for _, volume := range volumes.Items {
-				ref := volume.Spec.ClaimRef
-				if ref != nil && ref.Namespace == record.Namespace && ref.Name == durableVolumeName+"-"+record.Claim.Name {
-					return nil
-				}
-			}
+		if err := d.Require(ctx, cm, record); err != nil {
+			return err
 		}
-		for _, entry := range []struct {
-			ref    objectReference
-			object client.Object
-		}{{record.WarmPool, &extv1beta1.SandboxWarmPool{}}, {record.Template, &extv1beta1.SandboxTemplate{}}, {record.Anchor, &corev1.ConfigMap{}}} {
-			gone, err = d.deleteObject(ctx, record.Namespace, entry.ref, entry.object)
-			if err != nil || !gone {
-				return err
-			}
+		if err := d.verifyCleanupDescendants(ctx, cm, record); err != nil {
+			return err
+		}
+		record.Operation, record.DeletionPolicy = kit.OperationDelete, &policy
+		if err := d.captureCleanupStorage(ctx, record); err != nil {
+			return err
+		}
+		if err := d.Save(ctx, cm, record); err != nil {
+			return err
+		}
+		if err := d.deleteNative(ctx, record, metav1.DeletePropagationOrphan); err != nil {
+			return err
 		}
 		if err := validateRuntimeVolumes(record.Request.Runtime); err != nil {
 			return fmt.Errorf("Sandbox compute cleanup completed, but unmanaged storage prevents data disposition: %w", err)
 		}
-		record.Observation.State = workspaceprovider.AllocationDeleted
-		record.Observation.RetainedData = nil
-		record.Observation.Disposition = deletedDisposition(record.Volume != nil)
-		if err := d.save(ctx, cm, record); err != nil {
+		record.Deleted(deletedDisposition(record.Volume != nil))
+		if err := d.Save(ctx, cm, record); err != nil {
 			return err
 		}
-		observed = record.Observation
 		return d.releaseSuspended(ctx, cm, record)
 	})
-	return observed, err
 }
 
-// A stopped journal is insufficient authority to cascade-delete live native
-// objects. Recheck every recorded identity and the exact producer's stop proof
-// before the first cleanup mutation; subsequent retries allow prior deletion.
-func (d *Lifecycle) verifyCleanupDescendants(ctx context.Context, record *journalRecord) error {
-	sandboxRef := record.Sandbox
-	if sandboxRef.Name == "" {
-		sandboxRef.Name = record.Claim.Name
+// deleteNative closes both producers without cascading into replacement
+// descendants, then deletes the journaled Pod, storage and infrastructure by
+// their own identities.
+func (d *Lifecycle) deleteNative(ctx context.Context, record *journalRecord, claim metav1.DeletionPropagation) error {
+	remove := func(ref objectReference, object client.Object, propagation metav1.DeletionPropagation) kit.Step {
+		return func(ctx context.Context) error { return d.deleteObject(ctx, record, ref, object, propagation) }
 	}
-	sb := &sandboxv1beta1.Sandbox{}
-	for _, entry := range []struct {
-		ref    objectReference
-		object client.Object
-	}{{record.Anchor, &corev1.ConfigMap{}}, {record.Template, &extv1beta1.SandboxTemplate{}}, {record.WarmPool, &extv1beta1.SandboxWarmPool{}}, {record.Claim, &extv1beta1.SandboxClaim{}}, {sandboxRef, sb}} {
-		if entry.ref.Name == "" {
-			continue
-		}
-		err := d.client.Get(ctx, types.NamespacedName{Namespace: record.Namespace, Name: entry.ref.Name}, entry.object)
-		if apierrors.IsNotFound(err) {
-			if entry.ref.UID == "" && entry.ref.CreateIssued {
-				return fmt.Errorf("native creation outcome is unresolved")
-			}
-			continue
-		}
+	steps := []kit.Step{
+		remove(record.Claim, &extv1beta1.SandboxClaim{}, claim),
+		remove(record.sandboxReference(), &sandboxv1beta1.Sandbox{}, metav1.DeletePropagationOrphan),
+		func(ctx context.Context) error { return d.stopJournaledPod(ctx, record) },
+	}
+	if storage := record.Storage; storage != nil {
+		steps = append(steps, remove(objectReference{Name: storage.ClaimName, UID: storage.ClaimUID}, &corev1.PersistentVolumeClaim{}, metav1.DeletePropagationForeground))
+	}
+	return kit.Run(ctx, append(steps,
+		func(ctx context.Context) error { return d.awaitVolumesDeleted(ctx, record) },
+		remove(record.WarmPool, &extv1beta1.SandboxWarmPool{}, metav1.DeletePropagationForeground),
+		remove(record.Template, &extv1beta1.SandboxTemplate{}, metav1.DeletePropagationForeground),
+		remove(record.Anchor, &corev1.ConfigMap{}, metav1.DeletePropagationForeground),
+	)...)
+}
+
+// awaitVolumesDeleted waits for the dynamic provisioner, which owns the
+// backing volume: its finalizers are never bypassed. Provisioning may race
+// cancellation, so a volume bound after the last claim read also blocks.
+func (d *Lifecycle) awaitVolumesDeleted(ctx context.Context, record *journalRecord) error {
+	if storage := record.Storage; storage != nil && storage.VolumeName != "" {
+		volume := &corev1.PersistentVolume{}
+		found, err := kit.Find(ctx, d.Client, types.NamespacedName{Name: storage.VolumeName}, volume)
 		if err != nil {
 			return err
 		}
-		if entry.ref.UID == "" || entry.object.GetUID() != entry.ref.UID {
-			return workspaceprovider.ErrStaleIdentity
+		if found && volume.UID != storage.VolumeUID {
+			return sdk.ErrStaleIdentity
+		}
+		if found {
+			return kit.ErrPending
 		}
 	}
-	if sb.UID != "" {
+	if record.Volume == nil {
+		return nil
+	}
+	volumes := &corev1.PersistentVolumeList{}
+	if err := d.Client.List(ctx, volumes); err != nil {
+		return err
+	}
+	for _, volume := range volumes.Items {
+		if ref := volume.Spec.ClaimRef; ref != nil && ref.Namespace == record.Namespace && ref.Name == record.claimName() {
+			return kit.ErrPending
+		}
+	}
+	return nil
+}
+
+// A stopped journal is insufficient authority to delete live native objects.
+// Recheck every recorded identity and the exact producer's stop proof before
+// the first cleanup mutation; retries allow prior deletion.
+func (d *Lifecycle) verifyCleanupDescendants(ctx context.Context, cm *corev1.ConfigMap, record *journalRecord) error {
+	for _, native := range natives(cm, record) {
+		if _, err := d.exact(ctx, record, *native.ref, kit.Empty(native.desired)); err != nil {
+			return err
+		}
+	}
+	sb := &sandboxv1beta1.Sandbox{}
+	if found, err := d.exact(ctx, record, record.sandboxReference(), sb); err != nil || found {
+		if err != nil {
+			return err
+		}
 		return d.confirmSuspended(ctx, record, sb)
 	}
 	// A missing Sandbox cannot hide a process whose owner metadata disappeared.
 	if record.Pod != nil {
-		pod, err := d.journaledPod(ctx, record)
-		if err == nil && pod != nil {
-			return workspaceprovider.ErrInstanceRunning
-		}
-		if !apierrors.IsNotFound(err) {
-			return err
+		if _, err := d.journaledPod(ctx, record); !apierrors.IsNotFound(err) {
+			return runningUnless(err)
 		}
 	}
-	// The upstream producer's deterministic name also fences materialization
-	// that appeared before its Sandbox or Pod UID was ever committed.
-	_, err := d.pod(ctx, record, &sandboxv1beta1.Sandbox{ObjectMeta: metav1.ObjectMeta{Namespace: record.Namespace, Name: sandboxRef.Name, UID: sandboxRef.UID}})
-	if err == nil {
-		return workspaceprovider.ErrInstanceRunning
+	// Its deterministic name also fences materialization that appeared before
+	// its Sandbox or Pod UID was ever committed.
+	ref := record.sandboxReference()
+	_, err := d.pod(ctx, record, &sandboxv1beta1.Sandbox{ObjectMeta: metav1.ObjectMeta{Namespace: record.Namespace, Name: ref.Name, UID: ref.UID}})
+	if apierrors.IsNotFound(err) {
+		return nil
 	}
-	if !apierrors.IsNotFound(err) {
-		return err
-	}
-	return nil
+	return runningUnless(err)
 }
 
 func (d *Lifecycle) captureCleanupStorage(ctx context.Context, record *journalRecord) error {
 	if record.Volume == nil {
 		return nil
 	}
-	pvc := &corev1.PersistentVolumeClaim{}
-	err := d.client.Get(ctx, types.NamespacedName{Namespace: record.Namespace, Name: durableVolumeName + "-" + record.Claim.Name}, pvc)
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
+	claim := &corev1.PersistentVolumeClaim{}
+	if found, err := kit.Find(ctx, d.Client, record.key(record.claimName()), claim); !found {
 		return err
 	}
 	if record.Storage == nil {
-		owner := metav1.GetControllerOf(pvc)
+		owner := metav1.GetControllerOf(claim)
 		if record.Sandbox.UID == "" || owner == nil || owner.UID != record.Sandbox.UID || owner.Kind != "Sandbox" || owner.Name != record.Sandbox.Name {
 			return fmt.Errorf("cleanup PVC does not belong to the exact Sandbox")
 		}
-		record.Storage = &storageIdentity{ClaimName: pvc.Name, ClaimUID: pvc.UID}
-	} else if record.Storage.ClaimUID != pvc.UID {
-		return workspaceprovider.ErrStaleIdentity
+		record.Storage = &storageIdentity{ClaimName: claim.Name, ClaimUID: claim.UID}
 	}
-	if pvc.Spec.VolumeName != "" {
-		pv := &corev1.PersistentVolume{}
-		if err := d.client.Get(ctx, types.NamespacedName{Name: pvc.Spec.VolumeName}, pv); err != nil {
-			return err
-		}
-		if pv.Spec.ClaimRef == nil || pv.Spec.ClaimRef.UID != pvc.UID {
-			return workspaceprovider.ErrStaleIdentity
-		}
-		if record.Storage.VolumeUID != "" && (record.Storage.VolumeUID != pv.UID || record.Storage.VolumeName != pv.Name) {
-			return workspaceprovider.ErrStaleIdentity
-		}
-		record.Storage.VolumeName = pv.Name
-		record.Storage.VolumeUID = pv.UID
+	if record.Storage.ClaimUID != claim.UID {
+		return sdk.ErrStaleIdentity
 	}
+	if claim.Spec.VolumeName == "" {
+		return nil
+	}
+	volume := &corev1.PersistentVolume{}
+	if err := d.Client.Get(ctx, types.NamespacedName{Name: claim.Spec.VolumeName}, volume); err != nil {
+		return err
+	}
+	storage := record.Storage
+	if volume.Spec.ClaimRef == nil || volume.Spec.ClaimRef.UID != claim.UID || storage.VolumeUID != "" && (storage.VolumeUID != volume.UID || storage.VolumeName != volume.Name) {
+		return sdk.ErrStaleIdentity
+	}
+	storage.VolumeName, storage.VolumeUID = volume.Name, volume.UID
 	return nil
 }
 
-// A request retired before native materialization has no Sandbox to refresh.
-// Remove its remaining producers before assigning new native names to its
-// successor; the old stopped tombstone still retains every attempted identity.
-func (d *Lifecycle) removeUnmaterializedAllocation(ctx context.Context, record *journalRecord) (bool, error) {
-	for _, object := range []client.Object{&sandboxv1beta1.Sandbox{}, &corev1.Pod{}} {
-		err := d.client.Get(ctx, types.NamespacedName{Namespace: record.Namespace, Name: record.Claim.Name}, object)
-		if err == nil {
-			return false, workspaceprovider.ErrInstanceRunning
-		}
-		if !apierrors.IsNotFound(err) {
-			return false, err
-		}
+// removeUnmaterialized deletes the producers of a request retired before
+// native materialization, before its successor gets new native names. The old
+// stopped tombstone still retains every attempted identity.
+func (d *Lifecycle) removeUnmaterialized(ctx context.Context, record *journalRecord) error {
+	if err := d.verifyUnmaterialized(ctx, record); err != nil {
+		return err
 	}
-	for _, entry := range []struct {
-		ref    objectReference
-		object client.Object
-	}{{record.Claim, &extv1beta1.SandboxClaim{}}, {record.WarmPool, &extv1beta1.SandboxWarmPool{}}, {record.Template, &extv1beta1.SandboxTemplate{}}, {record.Anchor, &corev1.ConfigMap{}}} {
-		gone, err := d.deleteObject(ctx, record.Namespace, entry.ref, entry.object)
-		if err != nil || !gone {
-			return false, err
-		}
-	}
-	return true, nil
+	return d.deleteNative(ctx, record, metav1.DeletePropagationForeground)
 }
 
-func (d *Lifecycle) deleteObject(ctx context.Context, namespace string, ref objectReference, object client.Object, propagation ...metav1.DeletionPropagation) (bool, error) {
-	if ref.Name == "" {
-		return true, nil
-	}
-	err := d.client.Get(ctx, types.NamespacedName{Namespace: namespace, Name: ref.Name}, object)
-	if apierrors.IsNotFound(err) {
-		if ref.UID == "" && ref.CreateIssued {
-			return false, fmt.Errorf("native creation outcome is unresolved")
-		}
-		return true, nil
-	}
-	if err != nil {
+// exact reads a recorded object and requires its recorded lifetime.
+func (d *Lifecycle) exact(ctx context.Context, record *journalRecord, ref objectReference, object client.Object) (bool, error) {
+	found, err := kit.Find(ctx, d.Client, record.key(ref.Name), object)
+	switch {
+	case err != nil:
 		return false, err
+	case !found && ref.UID == "" && ref.CreateIssued:
+		return false, fmt.Errorf("native creation outcome is unresolved")
+	case found && (ref.UID == "" || object.GetUID() != ref.UID):
+		return false, sdk.ErrStaleIdentity
+	default:
+		return found, nil
 	}
-	if ref.UID == "" || object.GetUID() != ref.UID {
-		return false, workspaceprovider.ErrStaleIdentity
+}
+
+func (d *Lifecycle) deleteObject(ctx context.Context, record *journalRecord, ref objectReference, object client.Object, propagation metav1.DeletionPropagation) error {
+	if found, err := d.exact(ctx, record, ref, object); !found {
+		return err
 	}
+	return d.deleteExact(ctx, object, propagation)
+}
+
+// deleteExact deletes one observed object version and waits for its absence.
+func (d *Lifecycle) deleteExact(ctx context.Context, object client.Object, propagation metav1.DeletionPropagation) error {
 	if object.GetDeletionTimestamp() == nil {
-		policy := metav1.DeletePropagationForeground
-		if len(propagation) != 0 {
-			policy = propagation[0]
-		}
-		version := object.GetResourceVersion()
-		if err := d.client.Delete(ctx, object, &client.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &ref.UID, ResourceVersion: &version}, PropagationPolicy: &policy}); err != nil && !apierrors.IsNotFound(err) {
-			return false, err
+		uid, version := object.GetUID(), object.GetResourceVersion()
+		if err := client.IgnoreNotFound(d.Client.Delete(ctx, object, client.Preconditions{UID: &uid, ResourceVersion: &version}, client.PropagationPolicy(propagation))); err != nil {
+			return err
 		}
 	}
-	return false, nil
+	return kit.ErrPending
 }

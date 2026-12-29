@@ -70,7 +70,7 @@ func TestNativePreservesLiteralBootstrapNonce(t *testing.T) {
 	if observed.Startup == nil || observed.Startup.Process == nil || observed.Startup.Process.ChallengeSHA256 == "" {
 		t.Fatal("literal bootstrap nonce did not produce sealed process evidence")
 	}
-	_, record, err := driver(c, native).read(t.Context(), request.Key)
+	_, record, err := driver(c, native).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}

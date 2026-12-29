@@ -9,6 +9,7 @@ import (
 	"time"
 
 	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
 	pb "github.com/orka-agents/orka-workspace/providers/substrate/nativepb"
 	sdk "github.com/orka-agents/orka-workspace/sdk"
 	"google.golang.org/grpc"
@@ -153,7 +154,7 @@ func runConcurrently(t *testing.T, requests []sdk.WorkloadRequest, run func(int,
 func clonePrivateWorkspace(t *testing.T, c client.Client, base sdk.WorkloadRequest, name string) sdk.WorkloadRequest {
 	t.Helper()
 	source := &api.ExecutionWorkspace{}
-	if err := c.Get(t.Context(), clientKey(base.Key), source); err != nil {
+	if err := c.Get(t.Context(), kit.WorkspaceKey(base.Key), source); err != nil {
 		t.Fatal(err)
 	}
 	ws := source.DeepCopy()
@@ -210,7 +211,7 @@ func TestConcurrentPrivateWorkspacesClaimSparesSafely(t *testing.T) {
 	}()
 
 	d := func() *Lifecycle {
-		return &Lifecycle{client: c, control: native, config: Config{RouterEndpoint: fixtureRouter}, challengeClient: native}
+		return &Lifecycle{store: journals(c), control: native, config: Config{RouterEndpoint: fixtureRouter}, challengeClient: native}
 	}
 
 	identities := make([]sdk.InstanceIdentity, len(requests))
@@ -228,7 +229,7 @@ func TestConcurrentPrivateWorkspacesClaimSparesSafely(t *testing.T) {
 	// Every private workspace must own a distinct WorkerPool.
 	pools := map[string]string{}
 	for _, req := range requests {
-		_, rec, err := d().read(t.Context(), req.Key)
+		_, rec, err := d().Read(t.Context(), req.Key)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -310,7 +311,7 @@ func TestReconcilePollsAPendingWorkspaceWithBackoff(t *testing.T) {
 	other := clonePrivateWorkspace(t, c, request, "other")
 	native.registering = true
 	r := &ExecutionWorkspaceReconciler{Client: c, Control: native, Config: credentialConfig()}
-	key := ctrl.Request{NamespacedName: clientKey(request.Key)}
+	key := ctrl.Request{NamespacedName: kit.WorkspaceKey(request.Key)}
 	for _, want := range []time.Duration{200 * time.Millisecond, 400 * time.Millisecond, 800 * time.Millisecond, time.Second} {
 		result, err := r.Reconcile(t.Context(), key)
 		if err != nil || result.RequeueAfter != want {
@@ -331,7 +332,7 @@ func TestReconcilePollsAPendingWorkspaceWithBackoff(t *testing.T) {
 		t.Fatal("an ended pending run kept its poll state")
 	}
 	native.registering = true
-	otherKey := ctrl.Request{NamespacedName: clientKey(other.Key)}
+	otherKey := ctrl.Request{NamespacedName: kit.WorkspaceKey(other.Key)}
 	if result, err := r.Reconcile(t.Context(), otherKey); err != nil || result.RequeueAfter != pendingPollInitial {
 		t.Fatalf("pending workspace requeued after %s (%v)", result.RequeueAfter, err)
 	}

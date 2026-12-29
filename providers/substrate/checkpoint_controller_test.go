@@ -9,6 +9,7 @@ import (
 	"time"
 
 	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
@@ -34,7 +35,7 @@ func TestCheckpointMissingSourceRetriesWithoutClaimingOwnership(t *testing.T) {
 				}
 			} else {
 				workspace := &api.ExecutionWorkspace{}
-				if err := c.Get(t.Context(), clientKey(request.Key), workspace); err != nil {
+				if err := c.Get(t.Context(), kit.WorkspaceKey(request.Key), workspace); err != nil {
 					t.Fatal(err)
 				}
 				if err := c.Delete(t.Context(), workspace, client.Preconditions{UID: &workspace.UID}); err != nil {
@@ -44,7 +45,7 @@ func TestCheckpointMissingSourceRetriesWithoutClaimingOwnership(t *testing.T) {
 			before := checkpoint.DeepCopy()
 			missed := false
 			wrapped := interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{Get: func(ctx context.Context, inner client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-				if _, ok := obj.(*api.ExecutionWorkspace); transient && ok && key == clientKey(request.Key) && !missed {
+				if _, ok := obj.(*api.ExecutionWorkspace); transient && ok && key == kit.WorkspaceKey(request.Key) && !missed {
 					missed = true
 					return apierrors.NewNotFound(api.GroupVersion.WithResource("executionworkspaces").GroupResource(), key.Name)
 				}
@@ -85,7 +86,7 @@ func TestCheckpointCatalogCleanupRequiresExactProviderOwner(t *testing.T) {
 		t.Run(ownership, func(t *testing.T) {
 			c, native, request, _ := suspendedSource(t)
 			d := driver(c, native)
-			_, record, err := d.read(t.Context(), request.Key)
+			_, record, err := d.Read(t.Context(), request.Key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -98,7 +99,7 @@ func TestCheckpointCatalogCleanupRequiresExactProviderOwner(t *testing.T) {
 				t.Fatal("fixture lacks the exact retained native artifacts")
 			}
 			workspace := &api.ExecutionWorkspace{}
-			if err := c.Get(t.Context(), clientKey(request.Key), workspace); err != nil {
+			if err := c.Get(t.Context(), kit.WorkspaceKey(request.Key), workspace); err != nil {
 				t.Fatal(err)
 			}
 			// An orphaned workspace may be collected only while the exact

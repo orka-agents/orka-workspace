@@ -6,6 +6,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
+
 	workspacev1alpha1 "github.com/orka-agents/orka-workspace/api/v1alpha1"
 	"github.com/orka-agents/orka-workspace/conformance"
 	workspaceprovider "github.com/orka-agents/orka-workspace/sdk"
@@ -38,7 +40,7 @@ func (c *podClient) Create(ctx context.Context, object client.Object, options ..
 	found := false
 	for _, cm := range journals.Items {
 		var record journalRecord
-		if json.Unmarshal([]byte(cm.Data[journalDataKey]), &record) == nil && record.Pod != nil && record.Pod.Name == pod.Name && record.CreateIssued {
+		if json.Unmarshal([]byte(cm.Data[kit.JournalDataKey]), &record) == nil && record.Pod != nil && record.Pod.Name == pod.Name && record.CreateIssued {
 			found = true
 		}
 	}
@@ -124,7 +126,7 @@ func TestPodCreateLostResponseRecoversExactUID(t *testing.T) {
 	if _, err := New(c).EnsureAllocation(t.Context(), request); err == nil {
 		t.Fatal("expected lost response")
 	}
-	_, record, err := New(c).read(t.Context(), request.Key)
+	_, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +146,7 @@ func TestPodCreateLostResponseThenDisappearanceRefusesReplay(t *testing.T) {
 	if _, err := New(c).EnsureAllocation(t.Context(), request); err == nil {
 		t.Fatal("expected lost response")
 	}
-	_, original, err := New(c).read(t.Context(), request.Key)
+	_, original, err := New(c).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +169,7 @@ func TestPodCreateLostResponseThenDisappearanceRefusesReplay(t *testing.T) {
 	if c.creates != 1 {
 		t.Fatalf("replayed unresolved creation %d times", c.creates-1)
 	}
-	_, current, err := New(c).read(t.Context(), request.Key)
+	_, current, err := New(c).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +186,7 @@ func TestStopRecoversUIDAfterLostCreateResponse(t *testing.T) {
 	if _, err := New(c).EnsureAllocation(t.Context(), request); err == nil {
 		t.Fatal("expected lost response")
 	}
-	_, record, err := New(c).read(t.Context(), request.Key)
+	_, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -369,7 +371,7 @@ func TestProviderOutageCannotProveTermination(t *testing.T) {
 	if _, err := New(c).StopInstance(t.Context(), request.Key, ready.Identity); err == nil {
 		t.Fatal("outage proved termination")
 	}
-	_, record, err := New(c).read(t.Context(), request.Key)
+	_, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -499,7 +501,7 @@ func TestMissingJournalBeforeStatusCannotRecreateOrClaimDeletion(t *testing.T) {
 		t.Fatal("fixture unexpectedly published provider status")
 	}
 	cm := &corev1.ConfigMap{}
-	if err := c.Get(t.Context(), journalKey(request.Key), cm); err != nil {
+	if err := c.Get(t.Context(), format.Key(request.Key), cm); err != nil {
 		t.Fatal(err)
 	}
 	// Model forced journal loss after operator removal of provider protection.
@@ -542,5 +544,24 @@ func TestPodAdmissionInjectedImagePullSecretsAreRejected(t *testing.T) {
 	}
 	if c.creates != 1 {
 		t.Fatalf("Pod create attempts = %d", c.creates)
+	}
+}
+
+func TestRuntimeJournalWithoutPodIntentFailsClosed(t *testing.T) {
+	c, request := runtimeFixture(t)
+	first, err := New(c).EnsureAllocation(t.Context(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm, record, err := New(c).Read(t.Context(), request.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record.Pod = nil
+	if err := New(c).Save(t.Context(), cm, record); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := New(c).StopInstance(t.Context(), request.Key, first.Identity); err == nil {
+		t.Fatalf("a Pod without recorded intent was reported %s", out.State)
 	}
 }

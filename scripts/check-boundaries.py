@@ -33,6 +33,11 @@ def within(path, module):
     return path == module or path.startswith(module + "/")
 
 
+# providers/internal is the framework every provider shares. Providers may
+# import it; it must not import any of them.
+FRAMEWORK = "internal"
+
+
 def provider_name(path):
     if not path.startswith(PROVIDERS + "/"):
         return None
@@ -61,7 +66,7 @@ def check():
                     violations.add(f"shared package {source} imports provider: {target}")
                 owner = provider_name(source)
                 other = provider_name(target)
-                if owner and other and owner != other:
+                if owner and other and owner != other and other != FRAMEWORK:
                     violations.add(f"provider {owner} imports provider {other}: {source} -> {target}")
 
     if violations:

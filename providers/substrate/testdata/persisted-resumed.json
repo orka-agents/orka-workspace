@@ -1,0 +1,299 @@
+{
+ "configMaps": [
+  {
+   "data": {
+    "journalName": "substrate-workspace-f1cc75c1b0887016b7b0ab85c8e690896b8189f6",
+    "journalNamespace": "tenant",
+    "journalUID": "api-uid-1"
+   },
+   "metadata": {
+    "labels": {
+     "substrate.workspace.orka.ai/provider-uid": "provider-uid",
+     "substrate.workspace.orka.ai/workspace-uid": "workspace-uid"
+    },
+    "name": "ate-3e34264f3fbbd8e5a2b3929000badf24-owner",
+    "namespace": "native-workers",
+    "resourceVersion": "1",
+    "uid": "api-uid-6"
+   }
+  },
+  {
+   "data": {
+    "journalName": "substrate-workspace-f1cc75c1b0887016b7b0ab85c8e690896b8189f6",
+    "journalNamespace": "tenant",
+    "journalUID": "api-uid-1"
+   },
+   "metadata": {
+    "labels": {
+     "substrate.workspace.orka.ai/provider-uid": "provider-uid",
+     "substrate.workspace.orka.ai/workspace-uid": "workspace-uid"
+    },
+    "name": "ate-3e374151ab863944f980be1ad5cb8d9c-owner",
+    "namespace": "native-workers",
+    "resourceVersion": "1",
+    "uid": "api-uid-2"
+   }
+  },
+  {
+   "data": {
+    "checkpoint.json": "{\"version\":\"substrate.workspace.checkpoint.v2\",\"digest\":\"sha256:df6ce5107a9221972d655189ee61d973816d1efb5dda87fcc82b02c3e35d12cc\",\"checkpoint\":{\"tag\":{\"name\":\"orka-data-0f94c9fe040c6b53c21e2782cd0bd30e\",\"uid\":\"tag-orka-data-0f94c9fe040c6b53c21e2782cd0bd30e\",\"digest\":\"sha256:19a139509789bcba880f5d232c925c3e53c0835ac3f25b3e75721affb9b8eb55\",\"createIssued\":true},\"atespace\":\"native\",\"sourceName\":\"ate-3e374151ab863944f980be1ad5cb8d9c\",\"sourceUID\":\"actor-ate-3e374151ab863944f980be1ad5cb8d9c\",\"template\":{\"name\":\"ate-3e374151ab863944f980be1ad5cb8d9c-template\",\"uid\":\"template-ate-3e374151ab863944f980be1ad5cb8d9c-template\",\"digest\":\"sha256:e26c569393a749dcc8f0e2b9b0c12aa3615ab5ab00de3cae0777d35a08f6b29c\",\"createIssued\":true},\"snapshotURI\":\"gs://native/snapshots/atespaces/tags/tag-orka-data-0f94c9fe040c6b53c21e2782cd0bd30e\",\"createdAt\":\"2026-12-28T20:37:18Z\",\"sandboxRuntime\":{\"class\":\"gvisor\",\"schemaVersion\":\"v1\",\"digest\":\"sha256:b0760f5aadfc1d9fa0105850c8ae9ea1b3e8a83cdaaad2ed5c19e34bfd430006\"}},\"templateSpec\":{\"metadata\":{\"atespace\":\"native\",\"name\":\"ate-3e374151ab863944f980be1ad5cb8d9c-template\"},\"worker_selector\":{\"match_labels\":{\"selected\":\"native\",\"substrate.workspace.orka.ai/allocation-id\":\"ate-3e374151ab863944f980be1ad5cb8d9c\",\"substrate.workspace.orka.ai/instance-id\":\"ate-3e374151ab863944f980be1ad5cb8d9c\"}},\"containers\":[{\"name\":\"runtime\",\"image\":\"fixture.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"command\":[\"/bin/sh\",\"-ec\"],\"args\":[\"chmod 0755 /; chmod 0711 /durable /durable/orka-workspace; exec \\\"$@\\\"\",\"orka-substrate-init\",\"/usr/local/bin/orka-acp-runtime\"],\"env\":[{\"name\":\"ORKA_ACP_CREDENTIAL_BOOTSTRAP_NONCE\",\"value\":\"public-nonce\"},{\"name\":\"ORKA_ACP_CREDENTIAL_BOOTSTRAP_PUBLIC_KEY\",\"value\":\"public-key\"},{\"name\":\"ORKA_ACP_POD_UID\",\"value\":\"ate-3e374151ab863944f980be1ad5cb8d9c\"},{\"name\":\"ORKA_ACP_DURABLE_WORKSPACE_DIR\",\"value\":\"/durable/orka-workspace\"},{\"name\":\"ORKA_ACP_DURABLE_WORKSPACE_KEY\",\"value\":\"shared\"},{\"name\":\"SSL_CERT_FILE\",\"value\":\"/run/orka-substrate-egress-trust/trust-bundle.pem\"},{\"name\":\"REQUESTS_CA_BUNDLE\",\"value\":\"/run/orka-substrate-egress-trust/trust-bundle.pem\"},{\"name\":\"AWS_CA_BUNDLE\",\"value\":\"/run/orka-substrate-egress-trust/trust-bundle.pem\"},{\"name\":\"NODE_EXTRA_CA_CERTS\",\"value\":\"/run/orka-substrate-egress-trust/trust-bundle.pem\"},{\"name\":\"CURL_CA_BUNDLE\",\"value\":\"/run/orka-substrate-egress-trust/trust-bundle.pem\"},{\"name\":\"GIT_SSL_CAINFO\",\"value\":\"/run/orka-substrate-egress-trust/trust-bundle.pem\"},{\"name\":\"SSL_CERT_DIR\",\"value\":\"/run/orka-substrate-egress-trust\"}],\"wakeup_probe\":{\"http_get\":{\"path\":\"/v2/health\",\"port\":80},\"timeout_seconds\":120},\"volume_mounts\":[{\"name\":\"orka-workspace\",\"mount_path\":\"/durable/orka-workspace\"},{\"name\":\"orka-substrate-identity\",\"mount_path\":\"/run/orka-substrate-identity\"},{\"name\":\"orka-substrate-egress-trust\",\"mount_path\":\"/run/orka-substrate-egress-trust\"}]}],\"volumes\":[{\"name\":\"orka-workspace\",\"durable_dir\":{}},{\"name\":\"orka-substrate-identity\",\"system_info\":{\"data_sources\":[{\"actor_metadata\":{\"items\":[{\"field\":2,\"path\":\"atespace\"},{\"field\":1,\"path\":\"name\"},{\"field\":3,\"path\":\"uid\"}]}}]}},{\"name\":\"orka-substrate-egress-trust\",\"system_info\":{\"data_sources\":[{\"trust_bundle\":{\"names\":[\"egress-mitm.ate.dev\",\"system-roots.ate.dev\"],\"path\":\"trust-bundle.pem\"}}]}}],\"snapshot_config\":{\"storage_location\":\"gs://native/snapshots\",\"preferred_fidelity\":1,\"golden_snapshot_config\":{\"mode\":2}},\"resources\":{\"limits\":{\"cpu_millicores\":1000,\"memory_bytes\":536870912}}},\"runtimePoolSpec\":{\"replicas\":1,\"sandboxClasses\":[{\"configRef\":{\"name\":\"gvisor-default\"},\"name\":\"gvisor\"}],\"template\":{\"labels\":{\"substrate.workspace.orka.ai/allocation-id\":\"ate-3e374151ab863944f980be1ad5cb8d9c\",\"substrate.workspace.orka.ai/instance-id\":\"ate-3e374151ab863944f980be1ad5cb8d9c\"},\"resources\":{\"limits\":{\"cpu\":\"1\",\"memory\":\"576Mi\"},\"requests\":{\"cpu\":\"1\",\"memory\":\"576Mi\"}}},\"workerImage\":\"fixture.invalid/native-worker:pin\"},\"runtimePoolOperatorLabels\":{\"selected\":\"native\"},\"placement\":{\"namespace\":\"native-workers\",\"name\":\"native-workers\",\"uid\":\"worker-pool-uid\"},\"sourceWorkspace\":{\"name\":\"workspace\",\"uid\":\"workspace-uid\"},\"classBinding\":{\"name\":\"class\",\"uid\":\"class-uid\",\"generation\":1,\"profileHash\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"providerBinding\":{\"name\":\"substrate\",\"uid\":\"provider-uid\",\"generation\":1},\"owners\":{\"workspace:tenant/workspace:workspace-uid\":true}}"
+   },
+   "metadata": {
+    "finalizers": [
+     "v1.substrate.workspace.orka.ai/checkpoint-data"
+    ],
+    "labels": {
+     "substrate.workspace.orka.ai/checkpoint-catalog": "substrate.workspace.checkpoint.v2",
+     "substrate.workspace.orka.ai/provider-uid": "provider-uid"
+    },
+    "name": "substrate-data-405ce7b5b221aeb0ec52cb2218c4eb5a94d204d5",
+    "namespace": "tenant",
+    "resourceVersion": "1",
+    "uid": "api-uid-4"
+   }
+  },
+  {
+   "data": {
+    "record.json": "{\"version\":\"substrate.workspace.journal.v2\",\"request\":{\"sequence\":1,\"key\":{\"namespace\":\"tenant\",\"name\":\"workspace\",\"workspaceUID\":\"workspace-uid\",\"providerUID\":\"provider-uid\"},\"revision\":\"sha256:2bb21d24b00710f429d83eb72dabe885f8705e138cce423d99cd7d3ddcbe7c3c\",\"image\":\"fixture.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"command\":[\"/usr/local/bin/orka-acp-runtime\"],\"resources\":{},\"parametersRef\":{\"group\":\"substrate.workspace.orka.ai\",\"kind\":\"SubstrateWorkspaceProfile\",\"name\":\"native\"},\"parametersBinding\":{\"name\":\"native\",\"uid\":\"parameter-uid\",\"generation\":1,\"profileHash\":\"sha256:8444a965b7e117d938be10ed2b87b2c447a95cf9633c29bbcec106e72fbdc39c\"},\"runtime\":{\"egress\":{\"rules\":[{\"protocol\":\"HTTP\",\"host\":\"auth-proxy.orka-system.svc.cluster.local\",\"ports\":[8080]},{\"protocol\":\"HTTPS\",\"host\":\"api.example.com\",\"ports\":[443]}]},\"bootstrapPort\":80,\"poolBinding\":{\"name\":\"pool\",\"uid\":\"pool-uid\",\"generation\":1,\"profileHash\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"classBinding\":{\"name\":\"class\",\"uid\":\"class-uid\",\"generation\":1,\"profileHash\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"protocol\":\"orka.harness.v2\",\"containerName\":\"runtime\",\"template\":{\"metadata\":{\"namespace\":\"runtime\"},\"spec\":{\"containers\":[{\"name\":\"runtime\",\"image\":\"fixture.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"command\":[\"/usr/local/bin/orka-acp-runtime\"],\"env\":[{\"name\":\"ORKA_ACP_CREDENTIAL_BOOTSTRAP_NONCE\",\"value\":\"public-nonce\"},{\"name\":\"ORKA_ACP_CREDENTIAL_BOOTSTRAP_PUBLIC_KEY\",\"value\":\"public-key\"},{\"name\":\"ORKA_ACP_POD_UID\",\"valueFrom\":{\"fieldRef\":{\"fieldPath\":\"metadata.uid\"}}},{\"name\":\"ORKA_ACP_DURABLE_WORKSPACE_DIR\",\"value\":\"/durable/orka-workspace\"},{\"name\":\"ORKA_ACP_DURABLE_WORKSPACE_KEY\",\"value\":\"shared\"}],\"resources\":{},\"volumeMounts\":[{\"name\":\"orka-workspace\",\"mountPath\":\"/durable/orka-workspace\"}]}],\"restartPolicy\":\"Never\",\"automountServiceAccountToken\":false,\"securityContext\":{\"runAsUser\":0,\"runAsGroup\":0}}}}},\"observation\":{\"sequence\":1,\"retainedData\":{\"id\":\"orka-data-0f94c9fe040c6b53c21e2782cd0bd30e\",\"sourceInstance\":{\"allocationID\":\"ate-3e374151ab863944f980be1ad5cb8d9c\",\"instanceID\":\"ate-3e374151ab863944f980be1ad5cb8d9c\",\"requestRevision\":\"sha256:2bb21d24b00710f429d83eb72dabe885f8705e138cce423d99cd7d3ddcbe7c3c\"},\"proofSHA256\":\"sha256:df6ce5107a9221972d655189ee61d973816d1efb5dda87fcc82b02c3e35d12cc\"},\"key\":{\"namespace\":\"tenant\",\"name\":\"workspace\",\"workspaceUID\":\"workspace-uid\",\"providerUID\":\"provider-uid\"},\"identity\":{\"allocationID\":\"ate-3e374151ab863944f980be1ad5cb8d9c\",\"instanceID\":\"ate-3e374151ab863944f980be1ad5cb8d9c\",\"requestRevision\":\"sha256:2bb21d24b00710f429d83eb72dabe885f8705e138cce423d99cd7d3ddcbe7c3c\"},\"state\":\"Stopped\"},\"operation\":\"suspend\",\"atespace\":\"native\",\"suspendEnabled\":true,\"placement\":{\"namespace\":\"native-workers\",\"name\":\"native-workers\",\"uid\":\"worker-pool-uid\"},\"sourceSelector\":{\"selected\":\"native\"},\"runtimePool\":{\"name\":\"ate-3e374151ab863944f980be1ad5cb8d9c-workers\",\"uid\":\"api-uid-3\",\"digest\":\"sha256:d5cef33bc5152b96b2bd060f7170e98ea4bfcc3d1ede192ce63a3b0d6c6a008a\",\"createIssued\":true},\"runtimePoolSpec\":{\"replicas\":1,\"sandboxClasses\":[{\"configRef\":{\"name\":\"gvisor-default\"},\"name\":\"gvisor\"}],\"template\":{\"labels\":{\"substrate.workspace.orka.ai/allocation-id\":\"ate-3e374151ab863944f980be1ad5cb8d9c\",\"substrate.workspace.orka.ai/instance-id\":\"ate-3e374151ab863944f980be1ad5cb8d9c\"},\"resources\":{\"limits\":{\"cpu\":\"1\",\"memory\":\"576Mi\"},\"requests\":{\"cpu\":\"1\",\"memory\":\"576Mi\"}}},\"workerImage\":\"fixture.invalid/native-worker:pin\"},\"runtimePoolLabels\":{\"selected\":\"native\",\"substrate.workspace.orka.ai/allocation-id\":\"ate-3e374151ab863944f980be1ad5cb8d9c\",\"substrate.workspace.orka.ai/instance-id\":\"ate-3e374151ab863944f980be1ad5cb8d9c\",\"substrate.workspace.orka.ai/provider-uid\":\"provider-uid\",\"substrate.workspace.orka.ai/workspace-uid\":\"workspace-uid\"},\"runtimePoolDeleting\":true,\"anchor\":{\"name\":\"ate-3e374151ab863944f980be1ad5cb8d9c-owner\",\"uid\":\"api-uid-2\",\"createIssued\":true},\"egressPolicy\":{\"name\":\"default\",\"uid\":\"egress-1\",\"digest\":\"sha256:80ecb76e2eef1bb76d203ed1d3c65360f3d5e8d70e48eab73c5c03c960335003\",\"createIssued\":true},\"template\":{\"name\":\"ate-3e374151ab863944f980be1ad5cb8d9c-template\",\"uid\":\"template-ate-3e374151ab863944f980be1ad5cb8d9c-template\",\"digest\":\"sha256:e26c569393a749dcc8f0e2b9b0c12aa3615ab5ab00de3cae0777d35a08f6b29c\",\"createIssued\":true},\"templateSpec\":{\"metadata\":{\"atespace\":\"native\",\"name\":\"ate-3e374151ab863944f980be1ad5cb8d9c-template\"},\"worker_selector\":{\"match_labels\":{\"selected\":\"native\",\"substrate.workspace.orka.ai/allocation-id\":\"ate-3e374151ab863944f980be1ad5cb8d9c\",\"substrate.workspace.orka.ai/instance-id\":\"ate-3e374151ab863944f980be1ad5cb8d9c\"}},\"containers\":[{\"name\":\"runtime\",\"image\":\"fixture.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"command\":[\"/bin/sh\",\"-ec\"],\"args\":[\"chmod 0755 /; chmod 0711 /durable /durable/orka-workspace; exec \\\"$@\\\"\",\"orka-substrate-init\",\"/usr/local/bin/orka-acp-runtime\"],\"env\":[{\"name\":\"ORKA_ACP_CREDENTIAL_BOOTSTRAP_NONCE\",\"value\":\"public-nonce\"},{\"name\":\"ORKA_ACP_CREDENTIAL_BOOTSTRAP_PUBLIC_KEY\",\"value\":\"public-key\"},{\"name\":\"ORKA_ACP_POD_UID\",\"value\":\"ate-3e374151ab863944f980be1ad5cb8d9c\"},{\"name\":\"ORKA_ACP_DURABLE_WORKSPACE_DIR\",\"value\":\"/durable/orka-workspace\"},{\"name\":\"ORKA_ACP_DURABLE_WORKSPACE_KEY\",\"value\":\"shared\"},{\"name\":\"SSL_CERT_FILE\",\"value\":\"/run/orka-substrate-egress-trust/trust-bundle.pem\"},{\"name\":\"REQUESTS_CA_BUNDLE\",\"value\":\"/run/orka-substrate-egress-trust/trust-bundle.pem\"},{\"name\":\"AWS_CA_BUNDLE\",\"value\":\"/run/orka-substrate-egress-trust/trust-bundle.pem\"},{\"name\":\"NODE_EXTRA_CA_CERTS\",\"value\":\"/run/orka-substrate-egress-trust/trust-bundle.pem\"},{\"name\":\"CURL_CA_BUNDLE\",\"value\":\"/run/orka-substrate-egress-trust/trust-bundle.pem\"},{\"name\":\"GIT_SSL_CAINFO\",\"value\":\"/run/orka-substrate-egress-trust/trust-bundle.pem\"},{\"name\":\"SSL_CERT_DIR\",\"value\":\"/run/orka-substrate-egress-trust\"}],\"wakeup_probe\":{\"http_get\":{\"path\":\"/v2/health\",\"port\":80},\"timeout_seconds\":120},\"volume_mounts\":[{\"name\":\"orka-workspace\",\"mount_path\":\"/durable/orka-workspace\"},{\"name\":\"orka-substrate-identity\",\"mount_path\":\"/run/orka-substrate-identity\"},{\"name\":\"orka-substrate-egress-trust\",\"mount_path\":\"/run/orka-substrate-egress-trust\"}]}],\"volumes\":[{\"name\":\"orka-workspace\",\"durable_dir\":{}},{\"name\":\"orka-substrate-identity\",\"system_info\":{\"data_sources\":[{\"actor_metadata\":{\"items\":[{\"field\":2,\"path\":\"atespace\"},{\"field\":1,\"path\":\"name\"},{\"field\":3,\"path\":\"uid\"}]}}]}},{\"name\":\"orka-substrate-egress-trust\",\"system_info\":{\"data_sources\":[{\"trust_bundle\":{\"names\":[\"egress-mitm.ate.dev\",\"system-roots.ate.dev\"],\"path\":\"trust-bundle.pem\"}}]}}],\"snapshot_config\":{\"storage_location\":\"gs://native/snapshots\",\"preferred_fidelity\":1,\"golden_snapshot_config\":{\"mode\":2}},\"resources\":{\"limits\":{\"cpu_millicores\":1000,\"memory_bytes\":536870912}}},\"createTemplate\":{\"name\":\"ate-3e374151ab863944f980be1ad5cb8d9c-template\",\"uid\":\"template-ate-3e374151ab863944f980be1ad5cb8d9c-template\",\"digest\":\"sha256:e26c569393a749dcc8f0e2b9b0c12aa3615ab5ab00de3cae0777d35a08f6b29c\",\"createIssued\":true},\"actor\":{\"name\":\"ate-3e374151ab863944f980be1ad5cb8d9c\",\"uid\":\"actor-ate-3e374151ab863944f980be1ad5cb8d9c\",\"createIssued\":true},\"bootRequested\":true,\"worker\":{\"Name\":\"ate-3e374151ab863944f980be1ad5cb8d9c-workers-worker\",\"UID\":\"ate-3e374151ab863944f980be1ad5cb8d9c-workers-worker-native-uid\",\"Namespace\":\"native-workers\",\"Pool\":\"ate-3e374151ab863944f980be1ad5cb8d9c-workers\",\"Pod\":\"ate-3e374151ab863944f980be1ad5cb8d9c-workers-worker\",\"PodUID\":\"ate-3e374151ab863944f980be1ad5cb8d9c-workers-worker-uid\",\"AllocationID\":\"ate-3e374151ab863944f980be1ad5cb8d9c\",\"InstanceID\":\"ate-3e374151ab863944f980be1ad5cb8d9c\",\"Epoch\":1},\"workerRetiring\":true,\"workloadAbsent\":true,\"challengeSHA256\":\"sha256:92d1eab19640514943b48ab9dfc46ab4667bde4be8150c8fee8a28326500b459\",\"challengeVersion\":2,\"checkpoint\":{\"tag\":{\"name\":\"orka-data-0f94c9fe040c6b53c21e2782cd0bd30e\",\"uid\":\"tag-orka-data-0f94c9fe040c6b53c21e2782cd0bd30e\",\"digest\":\"sha256:19a139509789bcba880f5d232c925c3e53c0835ac3f25b3e75721affb9b8eb55\",\"createIssued\":true},\"atespace\":\"native\",\"sourceName\":\"ate-3e374151ab863944f980be1ad5cb8d9c\",\"sourceUID\":\"actor-ate-3e374151ab863944f980be1ad5cb8d9c\",\"template\":{\"name\":\"ate-3e374151ab863944f980be1ad5cb8d9c-template\",\"uid\":\"template-ate-3e374151ab863944f980be1ad5cb8d9c-template\",\"digest\":\"sha256:e26c569393a749dcc8f0e2b9b0c12aa3615ab5ab00de3cae0777d35a08f6b29c\",\"createIssued\":true},\"snapshotURI\":\"gs://native/snapshots/atespaces/tags/tag-orka-data-0f94c9fe040c6b53c21e2782cd0bd30e\",\"createdAt\":\"2026-12-28T20:37:18Z\",\"sandboxRuntime\":{\"class\":\"gvisor\",\"schemaVersion\":\"v1\",\"digest\":\"sha256:b0760f5aadfc1d9fa0105850c8ae9ea1b3e8a83cdaaad2ed5c19e34bfd430006\"}},\"checkpointCatalog\":{\"name\":\"substrate-data-405ce7b5b221aeb0ec52cb2218c4eb5a94d204d5\",\"uid\":\"api-uid-4\",\"digest\":\"sha256:df6ce5107a9221972d655189ee61d973816d1efb5dda87fcc82b02c3e35d12cc\"},\"deleteIssued\":true,\"startedAt\":\"2026-12-28T20:37:17Z\",\"timing\":{\"allocationStartedAt\":\"2026-12-28T20:37:17.981839Z\",\"workerPoolCreatedAt\":\"2026-12-28T20:37:17.992623Z\",\"templateCreatedAt\":\"2026-12-28T20:37:17.993801Z\",\"actorCreatedAt\":\"2026-12-28T20:37:17.995117Z\",\"workerActiveAt\":\"2026-12-28T20:37:17.999787Z\",\"resumeIssuedAt\":\"2026-12-28T20:37:18.000438Z\",\"challengeObservedAt\":\"2026-12-28T20:37:18.001981Z\",\"readyAt\":\"2026-12-28T20:37:18.003463Z\",\"retirementStartedAt\":\"2026-12-28T20:37:18.007679Z\",\"suspendIssuedAt\":\"2026-12-28T20:37:18.008558Z\",\"suspendedObservedAt\":\"2026-12-28T20:37:18.012859Z\",\"tagCompletedAt\":\"2026-12-28T20:37:18.019649Z\",\"workerAbsentAt\":\"2026-12-28T20:37:18.033303Z\",\"actorDeleteIssuedAt\":\"2026-12-28T20:37:18.034074Z\",\"stoppedAt\":\"2026-12-28T20:37:18.035650Z\"}}"
+   },
+   "metadata": {
+    "finalizers": [
+     "v1.substrate.workspace.orka.ai/journal-protection"
+    ],
+    "labels": {
+     "substrate.workspace.orka.ai/provider-uid": "provider-uid",
+     "substrate.workspace.orka.ai/workspace-uid": "workspace-uid"
+    },
+    "name": "substrate-history-a9d29c9e17aa504e15ac1236a9e2026ad4301071",
+    "namespace": "tenant",
+    "ownerReferences": [
+     {
+      "apiVersion": "workspace.orka.ai/v1alpha1",
+      "kind": "ExecutionWorkspace",
+      "name": "workspace",
+      "uid": "workspace-uid"
+     }
+    ],
+    "resourceVersion": "1",
+    "uid": "api-uid-5"
+   }
+  },
+  {
+   "data": {
+    "record.json": "{\"version\":\"substrate.workspace.journal.v2\",\"request\":{\"sequence\":2,\"previousInstance\":{\"allocationID\":\"ate-3e374151ab863944f980be1ad5cb8d9c\",\"instanceID\":\"ate-3e374151ab863944f980be1ad5cb8d9c\",\"requestRevision\":\"sha256:2bb21d24b00710f429d83eb72dabe885f8705e138cce423d99cd7d3ddcbe7c3c\"},\"retainedData\":{\"id\":\"orka-data-0f94c9fe040c6b53c21e2782cd0bd30e\",\"sourceInstance\":{\"allocationID\":\"ate-3e374151ab863944f980be1ad5cb8d9c\",\"instanceID\":\"ate-3e374151ab863944f980be1ad5cb8d9c\",\"requestRevision\":\"sha256:2bb21d24b00710f429d83eb72dabe885f8705e138cce423d99cd7d3ddcbe7c3c\"},\"proofSHA256\":\"sha256:df6ce5107a9221972d655189ee61d973816d1efb5dda87fcc82b02c3e35d12cc\"},\"key\":{\"namespace\":\"tenant\",\"name\":\"workspace\",\"workspaceUID\":\"workspace-uid\",\"providerUID\":\"provider-uid\"},\"revision\":\"sha256:fbafa56cfcb3e9a52fc798f65b30fca0e3978f4350dae2331e11cce0c924bc56\",\"image\":\"fixture.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"command\":[\"/usr/local/bin/orka-acp-runtime\"],\"resources\":{},\"parametersRef\":{\"group\":\"substrate.workspace.orka.ai\",\"kind\":\"SubstrateWorkspaceProfile\",\"name\":\"native\"},\"parametersBinding\":{\"name\":\"native\",\"uid\":\"parameter-uid\",\"generation\":1,\"profileHash\":\"sha256:8444a965b7e117d938be10ed2b87b2c447a95cf9633c29bbcec106e72fbdc39c\"},\"runtime\":{\"egress\":{\"rules\":[{\"protocol\":\"HTTP\",\"host\":\"auth-proxy.orka-system.svc.cluster.local\",\"ports\":[8080]},{\"protocol\":\"HTTPS\",\"host\":\"api.example.com\",\"ports\":[443]}]},\"bootstrapPort\":80,\"poolBinding\":{\"name\":\"pool\",\"uid\":\"pool-uid\",\"generation\":1,\"profileHash\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"classBinding\":{\"name\":\"class\",\"uid\":\"class-uid\",\"generation\":1,\"profileHash\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"protocol\":\"orka.harness.v2\",\"containerName\":\"runtime\",\"template\":{\"metadata\":{\"namespace\":\"runtime\"},\"spec\":{\"containers\":[{\"name\":\"runtime\",\"image\":\"fixture.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"command\":[\"/usr/local/bin/orka-acp-runtime\"],\"env\":[{\"name\":\"ORKA_ACP_CREDENTIAL_BOOTSTRAP_NONCE\",\"value\":\"public-nonce\"},{\"name\":\"ORKA_ACP_CREDENTIAL_BOOTSTRAP_PUBLIC_KEY\",\"value\":\"public-key\"},{\"name\":\"ORKA_ACP_POD_UID\",\"valueFrom\":{\"fieldRef\":{\"fieldPath\":\"metadata.uid\"}}},{\"name\":\"ORKA_ACP_DURABLE_WORKSPACE_DIR\",\"value\":\"/durable/orka-workspace\"},{\"name\":\"ORKA_ACP_DURABLE_WORKSPACE_KEY\",\"value\":\"shared\"}],\"resources\":{},\"volumeMounts\":[{\"name\":\"orka-workspace\",\"mountPath\":\"/durable/orka-workspace\"}]}],\"restartPolicy\":\"Never\",\"automountServiceAccountToken\":false,\"securityContext\":{\"runAsUser\":0,\"runAsGroup\":0}}}}},\"observation\":{\"sequence\":2,\"key\":{\"namespace\":\"tenant\",\"name\":\"workspace\",\"workspaceUID\":\"workspace-uid\",\"providerUID\":\"provider-uid\"},\"identity\":{\"allocationID\":\"ate-3e374151ab863944f980be1ad5cb8d9c\",\"instanceID\":\"ate-3e34264f3fbbd8e5a2b3929000badf24\",\"requestRevision\":\"sha256:fbafa56cfcb3e9a52fc798f65b30fca0e3978f4350dae2331e11cce0c924bc56\"},\"state\":\"Ready\",\"startup\":{\"process\":{\"namespace\":\"native\",\"name\":\"ate-3e34264f3fbbd8e5a2b3929000badf24\",\"uid\":\"actor-ate-3e34264f3fbbd8e5a2b3929000badf24\",\"version\":3,\"worker\":{\"namespace\":\"native-workers\",\"name\":\"ate-3e34264f3fbbd8e5a2b3929000badf24-workers-worker\",\"uid\":\"ate-3e34264f3fbbd8e5a2b3929000badf24-workers-worker-uid\"},\"challengeSHA256\":\"sha256:f60c917a57c78a128216e88b2ef596a1f06bdaca4299aec5324d33c29c7ada5a\",\"routerTarget\":\"native/ate-3e34264f3fbbd8e5a2b3929000badf24\"},\"contractVersion\":\"orka.workspace.lifecycle.v1\",\"identity\":{\"allocationID\":\"ate-3e374151ab863944f980be1ad5cb8d9c\",\"instanceID\":\"ate-3e34264f3fbbd8e5a2b3929000badf24\",\"requestRevision\":\"sha256:fbafa56cfcb3e9a52fc798f65b30fca0e3978f4350dae2331e11cce0c924bc56\"},\"endpoint\":\"https://router.test\"}},\"operation\":\"ensure\",\"atespace\":\"native\",\"suspendEnabled\":true,\"placement\":{\"namespace\":\"native-workers\",\"name\":\"native-workers\",\"uid\":\"worker-pool-uid\"},\"sourceSelector\":{\"selected\":\"native\"},\"runtimePool\":{\"name\":\"ate-3e34264f3fbbd8e5a2b3929000badf24-workers\",\"uid\":\"api-uid-7\",\"digest\":\"sha256:3c4bd47bfd45431c50ec968eea68f126f2cfd886a1e327c7d09ea5ef20e9c293\",\"createIssued\":true},\"runtimePoolSpec\":{\"replicas\":1,\"sandboxClasses\":[{\"configRef\":{\"name\":\"gvisor-default\"},\"name\":\"gvisor\"}],\"template\":{\"labels\":{\"substrate.workspace.orka.ai/allocation-id\":\"ate-3e374151ab863944f980be1ad5cb8d9c\",\"substrate.workspace.orka.ai/instance-id\":\"ate-3e34264f3fbbd8e5a2b3929000badf24\"},\"resources\":{\"limits\":{\"cpu\":\"1\",\"memory\":\"576Mi\"},\"requests\":{\"cpu\":\"1\",\"memory\":\"576Mi\"}}},\"workerImage\":\"fixture.invalid/native-worker:pin\"},\"runtimePoolLabels\":{\"selected\":\"native\",\"substrate.workspace.orka.ai/allocation-id\":\"ate-3e374151ab863944f980be1ad5cb8d9c\",\"substrate.workspace.orka.ai/instance-id\":\"ate-3e34264f3fbbd8e5a2b3929000badf24\",\"substrate.workspace.orka.ai/provider-uid\":\"provider-uid\",\"substrate.workspace.orka.ai/workspace-uid\":\"workspace-uid\"},\"anchor\":{\"name\":\"ate-3e34264f3fbbd8e5a2b3929000badf24-owner\",\"uid\":\"api-uid-6\",\"createIssued\":true},\"egressPolicy\":{\"name\":\"default\",\"uid\":\"egress-2\",\"digest\":\"sha256:80ecb76e2eef1bb76d203ed1d3c65360f3d5e8d70e48eab73c5c03c960335003\",\"createIssued\":true},\"template\":{\"name\":\"ate-3e34264f3fbbd8e5a2b3929000badf24-template\",\"uid\":\"template-ate-3e34264f3fbbd8e5a2b3929000badf24-template\",\"digest\":\"sha256:144e4d4973bd83314dd99845635b009277dc34426b87b84df85ed7bb9f0accf1\",\"createIssued\":true},\"templateSpec\":{\"metadata\":{\"atespace\":\"native\",\"name\":\"ate-3e34264f3fbbd8e5a2b3929000badf24-template\"},\"worker_selector\":{\"match_labels\":{\"selected\":\"native\",\"substrate.workspace.orka.ai/allocation-id\":\"ate-3e374151ab863944f980be1ad5cb8d9c\",\"substrate.workspace.orka.ai/instance-id\":\"ate-3e34264f3fbbd8e5a2b3929000badf24\"}},\"containers\":[{\"name\":\"runtime\",\"image\":\"fixture.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"command\":[\"/bin/sh\",\"-ec\"],\"args\":[\"chmod 0755 /; chmod 0711 /durable /durable/orka-workspace; exec \\\"$@\\\"\",\"orka-substrate-init\",\"/usr/local/bin/orka-acp-runtime\"],\"env\":[{\"name\":\"ORKA_ACP_CREDENTIAL_BOOTSTRAP_NONCE\",\"value\":\"public-nonce\"},{\"name\":\"ORKA_ACP_CREDENTIAL_BOOTSTRAP_PUBLIC_KEY\",\"value\":\"public-key\"},{\"name\":\"ORKA_ACP_POD_UID\",\"value\":\"ate-3e34264f3fbbd8e5a2b3929000badf24\"},{\"name\":\"ORKA_ACP_DURABLE_WORKSPACE_DIR\",\"value\":\"/durable/orka-workspace\"},{\"name\":\"ORKA_ACP_DURABLE_WORKSPACE_KEY\",\"value\":\"shared\"},{\"name\":\"SSL_CERT_FILE\",\"value\":\"/run/orka-substrate-egress-trust/trust-bundle.pem\"},{\"name\":\"REQUESTS_CA_BUNDLE\",\"value\":\"/run/orka-substrate-egress-trust/trust-bundle.pem\"},{\"name\":\"AWS_CA_BUNDLE\",\"value\":\"/run/orka-substrate-egress-trust/trust-bundle.pem\"},{\"name\":\"NODE_EXTRA_CA_CERTS\",\"value\":\"/run/orka-substrate-egress-trust/trust-bundle.pem\"},{\"name\":\"CURL_CA_BUNDLE\",\"value\":\"/run/orka-substrate-egress-trust/trust-bundle.pem\"},{\"name\":\"GIT_SSL_CAINFO\",\"value\":\"/run/orka-substrate-egress-trust/trust-bundle.pem\"},{\"name\":\"SSL_CERT_DIR\",\"value\":\"/run/orka-substrate-egress-trust\"}],\"wakeup_probe\":{\"http_get\":{\"path\":\"/v2/health\",\"port\":80},\"timeout_seconds\":120},\"volume_mounts\":[{\"name\":\"orka-workspace\",\"mount_path\":\"/durable/orka-workspace\"},{\"name\":\"orka-substrate-identity\",\"mount_path\":\"/run/orka-substrate-identity\"},{\"name\":\"orka-substrate-egress-trust\",\"mount_path\":\"/run/orka-substrate-egress-trust\"}]}],\"volumes\":[{\"name\":\"orka-workspace\",\"durable_dir\":{}},{\"name\":\"orka-substrate-identity\",\"system_info\":{\"data_sources\":[{\"actor_metadata\":{\"items\":[{\"field\":2,\"path\":\"atespace\"},{\"field\":1,\"path\":\"name\"},{\"field\":3,\"path\":\"uid\"}]}}]}},{\"name\":\"orka-substrate-egress-trust\",\"system_info\":{\"data_sources\":[{\"trust_bundle\":{\"names\":[\"egress-mitm.ate.dev\",\"system-roots.ate.dev\"],\"path\":\"trust-bundle.pem\"}}]}}],\"snapshot_config\":{\"storage_location\":\"gs://native/snapshots\",\"preferred_fidelity\":1,\"golden_snapshot_config\":{\"mode\":2}},\"resources\":{\"limits\":{\"cpu_millicores\":1000,\"memory_bytes\":536870912}}},\"createTemplate\":{\"name\":\"ate-3e374151ab863944f980be1ad5cb8d9c-template\",\"uid\":\"template-ate-3e374151ab863944f980be1ad5cb8d9c-template\",\"digest\":\"sha256:e26c569393a749dcc8f0e2b9b0c12aa3615ab5ab00de3cae0777d35a08f6b29c\",\"createIssued\":true},\"actor\":{\"name\":\"ate-3e34264f3fbbd8e5a2b3929000badf24\",\"uid\":\"actor-ate-3e34264f3fbbd8e5a2b3929000badf24\",\"createIssued\":true},\"bootRequested\":true,\"worker\":{\"Name\":\"ate-3e34264f3fbbd8e5a2b3929000badf24-workers-worker\",\"UID\":\"ate-3e34264f3fbbd8e5a2b3929000badf24-workers-worker-native-uid\",\"Namespace\":\"native-workers\",\"Pool\":\"ate-3e34264f3fbbd8e5a2b3929000badf24-workers\",\"Pod\":\"ate-3e34264f3fbbd8e5a2b3929000badf24-workers-worker\",\"PodUID\":\"ate-3e34264f3fbbd8e5a2b3929000badf24-workers-worker-uid\",\"AllocationID\":\"ate-3e374151ab863944f980be1ad5cb8d9c\",\"InstanceID\":\"ate-3e34264f3fbbd8e5a2b3929000badf24\",\"Epoch\":1},\"challengeSHA256\":\"sha256:f60c917a57c78a128216e88b2ef596a1f06bdaca4299aec5324d33c29c7ada5a\",\"challengeVersion\":3,\"inheritedCheckpoint\":{\"tag\":{\"name\":\"orka-data-0f94c9fe040c6b53c21e2782cd0bd30e\",\"uid\":\"tag-orka-data-0f94c9fe040c6b53c21e2782cd0bd30e\",\"digest\":\"sha256:19a139509789bcba880f5d232c925c3e53c0835ac3f25b3e75721affb9b8eb55\",\"createIssued\":true},\"atespace\":\"native\",\"sourceName\":\"ate-3e374151ab863944f980be1ad5cb8d9c\",\"sourceUID\":\"actor-ate-3e374151ab863944f980be1ad5cb8d9c\",\"template\":{\"name\":\"ate-3e374151ab863944f980be1ad5cb8d9c-template\",\"uid\":\"template-ate-3e374151ab863944f980be1ad5cb8d9c-template\",\"digest\":\"sha256:e26c569393a749dcc8f0e2b9b0c12aa3615ab5ab00de3cae0777d35a08f6b29c\",\"createIssued\":true},\"snapshotURI\":\"gs://native/snapshots/atespaces/tags/tag-orka-data-0f94c9fe040c6b53c21e2782cd0bd30e\",\"createdAt\":\"2026-12-28T20:37:18Z\",\"sandboxRuntime\":{\"class\":\"gvisor\",\"schemaVersion\":\"v1\",\"digest\":\"sha256:b0760f5aadfc1d9fa0105850c8ae9ea1b3e8a83cdaaad2ed5c19e34bfd430006\"}},\"restoreRuntime\":{\"class\":\"gvisor\",\"schemaVersion\":\"v1\",\"digest\":\"sha256:b0760f5aadfc1d9fa0105850c8ae9ea1b3e8a83cdaaad2ed5c19e34bfd430006\"},\"preResumeRuntime\":{\"class\":\"gvisor\",\"schemaVersion\":\"v1\",\"digest\":\"sha256:b0760f5aadfc1d9fa0105850c8ae9ea1b3e8a83cdaaad2ed5c19e34bfd430006\"},\"inheritedCatalog\":{\"name\":\"substrate-data-405ce7b5b221aeb0ec52cb2218c4eb5a94d204d5\",\"uid\":\"api-uid-4\",\"digest\":\"sha256:df6ce5107a9221972d655189ee61d973816d1efb5dda87fcc82b02c3e35d12cc\"},\"startedAt\":\"2026-12-28T20:37:18Z\",\"timing\":{\"allocationStartedAt\":\"2026-12-28T20:37:18.045930Z\",\"workerPoolCreatedAt\":\"2026-12-28T20:37:18.051808Z\",\"templateCreatedAt\":\"2026-12-28T20:37:18.055219Z\",\"actorCreatedAt\":\"2026-12-28T20:37:18.057256Z\",\"templateUpdateObservedAt\":\"2026-12-28T20:37:18.060936Z\",\"workerActiveAt\":\"2026-12-28T20:37:18.066202Z\",\"resumeIssuedAt\":\"2026-12-28T20:37:18.068229Z\",\"challengeObservedAt\":\"2026-12-28T20:37:18.071494Z\",\"readyAt\":\"2026-12-28T20:37:18.083226Z\"}}"
+   },
+   "metadata": {
+    "finalizers": [
+     "v1.substrate.workspace.orka.ai/journal-protection"
+    ],
+    "labels": {
+     "substrate.workspace.orka.ai/provider-uid": "provider-uid",
+     "substrate.workspace.orka.ai/workspace-uid": "workspace-uid"
+    },
+    "name": "substrate-workspace-f1cc75c1b0887016b7b0ab85c8e690896b8189f6",
+    "namespace": "tenant",
+    "ownerReferences": [
+     {
+      "apiVersion": "workspace.orka.ai/v1alpha1",
+      "kind": "ExecutionWorkspace",
+      "name": "workspace",
+      "uid": "workspace-uid"
+     }
+    ],
+    "resourceVersion": "42",
+    "uid": "api-uid-1"
+   }
+  }
+ ],
+ "workspaces": [
+  {
+   "metadata": {
+    "annotations": {
+     "v1.substrate.workspace.orka.ai/journal-required": "substrate-workspace-f1cc75c1b0887016b7b0ab85c8e690896b8189f6/api-uid-1"
+    },
+    "generation": 1,
+    "name": "workspace",
+    "namespace": "tenant",
+    "resourceVersion": "1001",
+    "uid": "workspace-uid"
+   },
+   "spec": {
+    "classBinding": {
+     "generation": 1,
+     "name": "class",
+     "profileHash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "uid": "class-uid"
+    },
+    "coreAdmission": {
+     "admittedGeneration": 1,
+     "classBinding": {
+      "generation": 1,
+      "name": "class",
+      "profileHash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "uid": "class-uid"
+     },
+     "providerBinding": {
+      "generation": 1,
+      "name": "substrate",
+      "uid": "provider-uid"
+     }
+    },
+    "desiredState": "Ready",
+    "lifecycle": {
+     "allowedOnDetach": [
+      "Suspend"
+     ],
+     "defaultOnDetach": "",
+     "deletionPolicy": {
+      "checkpoints": "Delete",
+      "persistentVolumes": "Delete",
+      "providerResources": "Delete"
+     },
+     "detachTimeout": "0s",
+     "maxLifetime": "1h0m0s"
+    },
+    "mode": "Interactive",
+    "providerBinding": {
+     "generation": 1,
+     "name": "substrate",
+     "uid": "provider-uid"
+    },
+    "sessionRef": {
+     "name": "session",
+     "uid": "session-uid"
+    },
+    "slot": "",
+    "workload": {
+     "command": [
+      "/usr/local/bin/orka-acp-runtime"
+     ],
+     "image": "fixture.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+     "key": {
+      "name": "workspace",
+      "namespace": "tenant",
+      "providerUID": "provider-uid",
+      "workspaceUID": "workspace-uid"
+     },
+     "parametersBinding": {
+      "generation": 1,
+      "name": "native",
+      "profileHash": "sha256:8444a965b7e117d938be10ed2b87b2c447a95cf9633c29bbcec106e72fbdc39c",
+      "uid": "parameter-uid"
+     },
+     "parametersRef": {
+      "group": "substrate.workspace.orka.ai",
+      "kind": "SubstrateWorkspaceProfile",
+      "name": "native"
+     },
+     "previousInstance": {
+      "allocationID": "ate-3e374151ab863944f980be1ad5cb8d9c",
+      "instanceID": "ate-3e374151ab863944f980be1ad5cb8d9c",
+      "requestRevision": "sha256:2bb21d24b00710f429d83eb72dabe885f8705e138cce423d99cd7d3ddcbe7c3c"
+     },
+     "resources": {},
+     "retainedData": {
+      "id": "orka-data-0f94c9fe040c6b53c21e2782cd0bd30e",
+      "proofSHA256": "sha256:df6ce5107a9221972d655189ee61d973816d1efb5dda87fcc82b02c3e35d12cc",
+      "sourceInstance": {
+       "allocationID": "ate-3e374151ab863944f980be1ad5cb8d9c",
+       "instanceID": "ate-3e374151ab863944f980be1ad5cb8d9c",
+       "requestRevision": "sha256:2bb21d24b00710f429d83eb72dabe885f8705e138cce423d99cd7d3ddcbe7c3c"
+      }
+     },
+     "revision": "sha256:fbafa56cfcb3e9a52fc798f65b30fca0e3978f4350dae2331e11cce0c924bc56",
+     "runtime": {
+      "bootstrapPort": 80,
+      "classBinding": {
+       "generation": 1,
+       "name": "class",
+       "profileHash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "uid": "class-uid"
+      },
+      "containerName": "runtime",
+      "egress": {
+       "rules": [
+        {
+         "host": "auth-proxy.orka-system.svc.cluster.local",
+         "ports": [
+          8080
+         ],
+         "protocol": "HTTP"
+        },
+        {
+         "host": "api.example.com",
+         "ports": [
+          443
+         ],
+         "protocol": "HTTPS"
+        }
+       ]
+      },
+      "poolBinding": {
+       "generation": 1,
+       "name": "pool",
+       "profileHash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "uid": "pool-uid"
+      },
+      "protocol": "orka.harness.v2",
+      "template": {
+       "metadata": {
+        "namespace": "runtime"
+       },
+       "spec": {
+        "automountServiceAccountToken": false,
+        "containers": [
+         {
+          "command": [
+           "/usr/local/bin/orka-acp-runtime"
+          ],
+          "env": [
+           {
+            "name": "ORKA_ACP_CREDENTIAL_BOOTSTRAP_NONCE",
+            "value": "public-nonce"
+           },
+           {
+            "name": "ORKA_ACP_CREDENTIAL_BOOTSTRAP_PUBLIC_KEY",
+            "value": "public-key"
+           },
+           {
+            "name": "ORKA_ACP_POD_UID",
+            "valueFrom": {
+             "fieldRef": {
+              "fieldPath": "metadata.uid"
+             }
+            }
+           },
+           {
+            "name": "ORKA_ACP_DURABLE_WORKSPACE_DIR",
+            "value": "/durable/orka-workspace"
+           },
+           {
+            "name": "ORKA_ACP_DURABLE_WORKSPACE_KEY",
+            "value": "shared"
+           }
+          ],
+          "image": "fixture.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+          "name": "runtime",
+          "resources": {},
+          "volumeMounts": [
+           {
+            "mountPath": "/durable/orka-workspace",
+            "name": "orka-workspace"
+           }
+          ]
+         }
+        ],
+        "restartPolicy": "Never",
+        "securityContext": {
+         "runAsGroup": 0,
+         "runAsUser": 0
+        }
+       }
+      }
+     },
+     "sequence": 2
+    }
+   }
+  }
+ ]
+}

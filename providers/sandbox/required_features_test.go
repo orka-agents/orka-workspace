@@ -103,14 +103,14 @@ func TestLegacyUnadvertisedSandboxFeatureWithdrawsStartupButStillCleansUp(t *tes
 	if err := admit(t, c)(t.Context(), request); err != nil {
 		t.Fatal(err)
 	}
-	cm, record, err := New(c).read(t.Context(), request.Key)
+	cm, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
 	record.Request = request
 	record.Observation.Identity.RequestRevision = request.Revision
 	record.Observation.Startup.Identity = record.Observation.Identity
-	if err := New(c).save(t.Context(), cm, record); err != nil {
+	if err := New(c).Save(t.Context(), cm, record); err != nil {
 		t.Fatal(err)
 	}
 	if observed, err := New(c).Observe(t.Context(), request.Key); err == nil || !strings.Contains(err.Error(), "required feature") || observed.Startup != nil {

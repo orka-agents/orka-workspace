@@ -40,56 +40,38 @@ const (
 	nativeLagPolls = 20
 )
 
-// workerWakes indexes, per worker pool, the workspaces whose latest pass
-// waits on it. A workspace waits on at most one pool, its record's. Entries
-// are dropped when a pass starts, when it ends without pending, and when
-// the workspace is gone.
+// workerWakes records the one worker pool each workspace's latest pass waits
+// on. Entries are dropped when a pass starts, when it ends without pending,
+// and when the workspace is gone.
 type workerWakes struct {
-	mu         sync.Mutex
-	pools      map[types.NamespacedName]map[types.NamespacedName]struct{}
-	workspaces map[types.NamespacedName]types.NamespacedName
+	mu    sync.Mutex
+	pools map[types.NamespacedName]types.NamespacedName // by workspace
 }
 
 func (w *workerWakes) await(workspace, pool types.NamespacedName) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.forgetLocked(workspace)
 	if w.pools == nil {
-		w.pools = map[types.NamespacedName]map[types.NamespacedName]struct{}{}
-		w.workspaces = map[types.NamespacedName]types.NamespacedName{}
+		w.pools = map[types.NamespacedName]types.NamespacedName{}
 	}
-	if w.pools[pool] == nil {
-		w.pools[pool] = map[types.NamespacedName]struct{}{}
-	}
-	w.pools[pool][workspace] = struct{}{}
-	w.workspaces[workspace] = pool
+	w.pools[workspace] = pool
 }
 
 func (w *workerWakes) forget(workspace types.NamespacedName) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.forgetLocked(workspace)
-}
-
-func (w *workerWakes) forgetLocked(workspace types.NamespacedName) {
-	pool, found := w.workspaces[workspace]
-	if !found {
-		return
-	}
-	delete(w.workspaces, workspace)
-	delete(w.pools[pool], workspace)
-	if len(w.pools[pool]) == 0 {
-		delete(w.pools, pool)
-	}
+	delete(w.pools, workspace)
 }
 
 // waiting returns the workspaces waiting on pool, in a stable order.
 func (w *workerWakes) waiting(pool types.NamespacedName) []types.NamespacedName {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	out := make([]types.NamespacedName, 0, len(w.pools[pool]))
-	for workspace := range w.pools[pool] {
-		out = append(out, workspace)
+	var out []types.NamespacedName
+	for workspace, awaited := range w.pools {
+		if awaited == pool {
+			out = append(out, workspace)
+		}
 	}
 	slices.SortFunc(out, func(a, b types.NamespacedName) int { return strings.Compare(a.String(), b.String()) })
 	return out
@@ -97,32 +79,17 @@ func (w *workerWakes) waiting(pool types.NamespacedName) []types.NamespacedName 
 
 // workerWait is what one workspace pass reports about its worker wait.
 type workerWait struct {
-	register func(pool types.NamespacedName)
-
-	mu        sync.Mutex
+	register  func(pool types.NamespacedName)
 	nativeLag bool
-}
-
-func (w *workerWait) begin() {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.nativeLag = false
-}
-
-func (w *workerWait) lagging() bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.nativeLag
 }
 
 // awaitWorker registers, before the pass reads its worker, the pool an event
 // should wake it for. Registering first means an event that lands while the
 // pass reads is either already visible to it or re-queues the workspace.
 func (d *Lifecycle) awaitWorker(record *journalRecord) {
-	if d.wait == nil || d.wait.register == nil || record.RuntimePool.Name == "" {
-		return
+	if d.wait != nil {
+		d.wait.register(poolKey(record))
 	}
-	d.wait.register(types.NamespacedName{Namespace: record.Placement.Namespace, Name: record.RuntimePool.Name})
 }
 
 // noteNativeLag marks the pass as waiting only on native state when the
@@ -132,25 +99,10 @@ func (d *Lifecycle) noteNativeLag(ctx context.Context, worker *pb.Worker) {
 	if d.wait == nil {
 		return
 	}
-	if worker != nil {
-		pod := &corev1.Pod{}
-		if err := d.client.Get(ctx, types.NamespacedName{Namespace: worker.GetWorkerNamespace(), Name: worker.GetWorkerPod()}, pod); err != nil ||
-			string(pod.UID) != worker.GetWorkerPodUid() || pod.DeletionTimestamp != nil || !podReady(pod) {
-			return
-		}
-	}
-	d.wait.mu.Lock()
-	defer d.wait.mu.Unlock()
-	d.wait.nativeLag = true
-}
-
-func podReady(pod *corev1.Pod) bool {
-	for _, condition := range pod.Status.Conditions {
-		if condition.Type == corev1.PodReady {
-			return condition.Status == corev1.ConditionTrue
-		}
-	}
-	return false
+	pod, err := d.workerPod(ctx, placementOf(worker), nil, true)
+	d.wait.nativeLag = err == nil && pod != nil && pod.DeletionTimestamp == nil && slices.ContainsFunc(pod.Status.Conditions, func(condition corev1.PodCondition) bool {
+		return condition.Type == corev1.PodReady && condition.Status == corev1.ConditionTrue
+	})
 }
 
 // workerPoolOf names the worker pool a watched object belongs to: a worker
@@ -176,9 +128,8 @@ func (r *ExecutionWorkspaceReconciler) wakeWorkerWaiters(_ context.Context, obj 
 	if !ok {
 		return nil
 	}
-	waiting := r.wakes.waiting(pool)
-	requests := make([]reconcile.Request, 0, len(waiting))
-	for _, workspace := range waiting {
+	var requests []reconcile.Request
+	for _, workspace := range r.wakes.waiting(pool) {
 		r.polls.restart(workspace)
 		requests = append(requests, reconcile.Request{NamespacedName: workspace})
 	}

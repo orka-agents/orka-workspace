@@ -115,14 +115,14 @@ func legacyStorageAllocation(t *testing.T) (*podClient, workspaceprovider.Worklo
 	if err := publishRequest(t.Context(), c, request); err != nil {
 		t.Fatal(err)
 	}
-	cm, record, err := New(c).read(t.Context(), request.Key)
+	cm, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
 	record.Request = request
 	record.Observation.Identity.RequestRevision = request.Revision
 	record.Observation.Startup.Identity = record.Observation.Identity
-	if err := New(c).save(t.Context(), cm, record); err != nil {
+	if err := New(c).Save(t.Context(), cm, record); err != nil {
 		t.Fatal(err)
 	}
 	pod := &corev1.Pod{}
@@ -153,7 +153,7 @@ func TestLegacyPersistentStorageStopsExactPodWithoutClaimingStorageDeletion(t *t
 	if err != nil || stopped.State != workspaceprovider.AllocationStopped || stopped.Identity != identity || stopped.Startup != nil {
 		t.Fatalf("legacy exact Pod cleanup failed: %v", err)
 	}
-	_, record, err := New(c).read(t.Context(), request.Key)
+	_, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,7 +170,7 @@ func TestLegacyPersistentStorageStopsExactPodWithoutClaimingStorageDeletion(t *t
 			t.Fatalf("legacy storage deletion was falsely confirmed: %v", err)
 		}
 	}
-	_, record, err = New(c).read(t.Context(), request.Key)
+	_, record, err = New(c).Read(t.Context(), request.Key)
 	if err != nil || !reflect.DeepEqual(recordBefore, *record) {
 		t.Fatalf("legacy stopped journal changed: %v", err)
 	}
@@ -184,7 +184,7 @@ func TestLegacyPersistentStorageStopsExactPodWithoutClaimingStorageDeletion(t *t
 
 func TestLegacyUnsupportedStorageDeletionClaimsCannotBeReplayed(t *testing.T) {
 	c, request, identity := legacyStorageAllocation(t)
-	cm, record, err := New(c).read(t.Context(), request.Key)
+	cm, record, err := New(c).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,7 +195,7 @@ func TestLegacyUnsupportedStorageDeletionClaimsCannotBeReplayed(t *testing.T) {
 	record.Observation.State = workspaceprovider.AllocationDeleted
 	record.Observation.Startup = nil
 	record.Observation.Disposition = fakeDeletedDisposition(policy)
-	if err := New(c).save(t.Context(), cm, record); err != nil {
+	if err := New(c).Save(t.Context(), cm, record); err != nil {
 		t.Fatal(err)
 	}
 	for _, operation := range []struct {

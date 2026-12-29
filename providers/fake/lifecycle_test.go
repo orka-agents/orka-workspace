@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
+
 	workspacev1alpha1 "github.com/orka-agents/orka-workspace/api/v1alpha1"
 	"github.com/orka-agents/orka-workspace/conformance"
 	fakev1alpha1 "github.com/orka-agents/orka-workspace/providers/fake/api/v1alpha1"
@@ -44,6 +46,55 @@ func TestLifecycleConformance(t *testing.T) {
 	c, request := fixture(t)
 	if err := conformance.Check(t.Context(), func() workspaceprovider.Lifecycle { return New(c) }, request); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// unrepeatable completes an operation after a number of calls and rejects any
+// further one, as a provider that cannot recover a lost response would.
+type unrepeatable struct {
+	*Lifecycle
+	operation string
+	completes int
+	calls     *int
+}
+
+func (u unrepeatable) once(operation string, observed workspaceprovider.AllocationObservation, err error) (workspaceprovider.AllocationObservation, error) {
+	if operation != u.operation || err != nil {
+		return observed, err
+	}
+	switch *u.calls++; {
+	case *u.calls < u.completes:
+		observed.State = workspaceprovider.AllocationPending
+	case *u.calls > u.completes:
+		return workspaceprovider.AllocationObservation{}, fmt.Errorf("%s cannot be repeated", operation)
+	}
+	return observed, nil
+}
+
+func (u unrepeatable) StopInstance(ctx context.Context, key workspaceprovider.AllocationKey, identity workspaceprovider.InstanceIdentity) (workspaceprovider.AllocationObservation, error) {
+	observed, err := u.Lifecycle.StopInstance(ctx, key, identity)
+	return u.once("stop", observed, err)
+}
+
+func (u unrepeatable) DeleteAllocation(ctx context.Context, key workspaceprovider.AllocationKey, identity workspaceprovider.InstanceIdentity, policy workspacev1alpha1.ExecutionWorkspaceDeletionPolicy) (workspaceprovider.AllocationObservation, error) {
+	observed, err := u.Lifecycle.DeleteAllocation(ctx, key, identity, policy)
+	return u.once("delete", observed, err)
+}
+
+func TestConformanceRejectsUnrepeatableRetirement(t *testing.T) {
+	for _, operation := range []string{"stop", "delete"} {
+		for completes := range 2 {
+			t.Run(fmt.Sprintf("%s completed by call %d", operation, completes+1), func(t *testing.T) {
+				c, request := fixture(t)
+				calls := 0
+				err := conformance.Check(t.Context(), func() workspaceprovider.Lifecycle {
+					return unrepeatable{New(c), operation, completes + 1, &calls}
+				}, request)
+				if err == nil || !strings.Contains(err.Error(), operation+" cannot be repeated") {
+					t.Fatalf("a provider that cannot repeat %s passed conformance: %v", operation, err)
+				}
+			})
+		}
 	}
 }
 
@@ -182,7 +233,7 @@ func TestJournalBoundAndRuntimeRejection(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			c, request := fixture(t)
 			if kind == "oversize" {
-				request.Args = []string{strings.Repeat("x", MaxJournalBytes)}
+				request.Args = []string{strings.Repeat("x", kit.MaxJournalBytes)}
 			} else {
 				request.Runtime = &workspaceprovider.RuntimeWorkload{}
 			}
@@ -218,7 +269,7 @@ func TestDeletedTombstoneRetainsOwnerAndPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	cm := &corev1.ConfigMap{}
-	if err := c.Get(t.Context(), journalKey(request.Key), cm); err != nil {
+	if err := c.Get(t.Context(), format.Key(request.Key), cm); err != nil {
 		t.Fatal(err)
 	}
 	if len(cm.OwnerReferences) != 1 || cm.OwnerReferences[0].UID != request.Key.WorkspaceUID {
@@ -265,7 +316,7 @@ type intentWriteDelay struct {
 
 func (c *intentWriteDelay) Update(ctx context.Context, object client.Object, options ...client.UpdateOption) error {
 	err := c.Client.Update(ctx, object, options...)
-	if cm, ok := object.(*corev1.ConfigMap); ok && err == nil && strings.Contains(cm.Data[journalDataKey], `"operation":"suspend"`) && c.expire != nil {
+	if cm, ok := object.(*corev1.ConfigMap); ok && err == nil && strings.Contains(cm.Data[kit.JournalDataKey], `"operation":"suspend"`) && c.expire != nil {
 		c.expire()
 		c.expire = nil
 	}

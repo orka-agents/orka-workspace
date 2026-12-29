@@ -34,10 +34,7 @@ func TestNativeEgressTrustOnlyWhenHTTPSIsIntercepted(t *testing.T) {
 		_, _, request := fixture(t, false)
 		request.Runtime.Egress = passthrough
 		coreSizedEnvironment(t, &request.Runtime.Template.Spec.Containers[0], entries)
-		record, err := newRecord(request)
-		if err != nil {
-			t.Fatal(err)
-		}
+		record := newRecord(request)
 		compiled, err := compileContainer(record)
 		if err != nil {
 			t.Fatalf("%d-entry core environment without interception was refused: %v", entries, err)
@@ -60,10 +57,7 @@ func TestNativeEgressTrustOnlyWhenHTTPSIsIntercepted(t *testing.T) {
 	request.Runtime.Egress = &api.RuntimeEgressPolicy{Rules: append(slices.Clone(passthrough.Rules),
 		api.RuntimeEgressRule{Protocol: api.RuntimeEgressHTTPS, Host: "registry.example.com", Ports: []int32{443}})}
 	coreSizedEnvironment(t, &request.Runtime.Template.Spec.Containers[0], 31)
-	record, err := newRecord(request)
-	if err != nil {
-		t.Fatal(err)
-	}
+	record := newRecord(request)
 	if _, err := compileContainer(record); err == nil || !strings.Contains(err.Error(), "HTTPS interception") {
 		t.Fatalf("over-limit interception error = %v", err)
 	}
@@ -71,10 +65,7 @@ func TestNativeEgressTrustOnlyWhenHTTPSIsIntercepted(t *testing.T) {
 	intercepted := request.Runtime.Egress
 	_, _, request = fixture(t, false)
 	request.Runtime.Egress = intercepted
-	record, err = newRecord(request)
-	if err != nil {
-		t.Fatal(err)
-	}
+	record = newRecord(request)
 	compiled, err := compileContainer(record)
 	if err != nil {
 		t.Fatal(err)

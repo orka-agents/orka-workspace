@@ -5,6 +5,8 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/orka-agents/orka-workspace/providers/internal/kit"
+
 	workspacev1alpha1 "github.com/orka-agents/orka-workspace/api/v1alpha1"
 	workspaceprovider "github.com/orka-agents/orka-workspace/sdk"
 	corev1 "k8s.io/api/core/v1"
@@ -136,7 +138,7 @@ func TestLegacyDeletedCredentialDispositionRecoveryIsReadOnly(t *testing.T) {
 func TestLegacyDeletedCredentialDispositionHistoryRecoveryIsReadOnly(t *testing.T) {
 	c, request, tombstone, legacy := legacyCredentialTombstone(t)
 	history := tombstone.DeepCopy()
-	history.Name = historyKey(request.Key, request.Sequence).Name
+	history.Name = format.HistoryKey(request.Key, request.Sequence).Name
 	history.ResourceVersion = ""
 	history.UID = "legacy-history-uid"
 	if err := c.Create(t.Context(), history); err != nil {
@@ -152,11 +154,8 @@ func TestLegacyDeletedCredentialDispositionHistoryRecoveryIsReadOnly(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	current, err := newRecord(next, legacy.Observation.Identity.AllocationID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := New(c).save(t.Context(), tombstone, current); err != nil {
+	current := newRecord(next, legacy.Observation.Identity.AllocationID)
+	if err := New(c).Save(t.Context(), tombstone, current); err != nil {
 		t.Fatal(err)
 	}
 	observation, err := New(c).EnsureAllocation(t.Context(), request)
@@ -194,7 +193,7 @@ func TestLegacyDeletedCredentialDispositionRejectsMissingOrMalformedEvidence(t *
 		t.Run(tc.name, func(t *testing.T) {
 			c, request, tombstone, legacy := legacyCredentialTombstone(t)
 			tc.mutate(legacy)
-			if err := New(c).save(t.Context(), tombstone, legacy); err != nil {
+			if err := New(c).Save(t.Context(), tombstone, legacy); err != nil {
 				t.Fatal(err)
 			}
 			for _, operation := range []func() (workspaceprovider.AllocationObservation, error){
@@ -229,16 +228,16 @@ func legacyCredentialTombstone(t *testing.T) (client.Client, workspaceprovider.W
 		t.Fatal(err)
 	}
 	tombstone := &corev1.ConfigMap{}
-	if err := c.Get(t.Context(), journalKey(request.Key), tombstone); err != nil {
+	if err := c.Get(t.Context(), format.Key(request.Key), tombstone); err != nil {
 		t.Fatal(err)
 	}
 	var legacy journalRecord
-	if err := json.Unmarshal([]byte(tombstone.Data[journalDataKey]), &legacy); err != nil {
+	if err := json.Unmarshal([]byte(tombstone.Data[kit.JournalDataKey]), &legacy); err != nil {
 		t.Fatal(err)
 	}
 	legacy.Observation.Disposition.AccessCredentials = workspacev1alpha1.DispositionRevoked
 	legacy.Observation.Disposition.EphemeralSecrets = workspacev1alpha1.DispositionDeleted
-	if err := New(c).save(t.Context(), tombstone, &legacy); err != nil {
+	if err := New(c).Save(t.Context(), tombstone, &legacy); err != nil {
 		t.Fatal(err)
 	}
 	return c, request, tombstone, &legacy

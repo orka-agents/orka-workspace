@@ -87,7 +87,7 @@ func TestNativeRejectsAdmittedPodSchedulingBeforeEffects(t *testing.T) {
 			if native.boots != 0 || len(native.actors) != 0 || len(native.templates) != 1 || len(native.workers) != 0 {
 				t.Fatal("unsupported scheduling created native compute or a template")
 			}
-			if err := c.Get(t.Context(), journalKey(request.Key), &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
+			if err := c.Get(t.Context(), format.Key(request.Key), &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
 				t.Fatalf("unsupported scheduling created an allocation journal: %v", err)
 			}
 		})
@@ -114,7 +114,7 @@ func TestNativeRejectsKubernetesEnvironmentExpansionBeforeEffects(t *testing.T) 
 			if native.boots != 0 || len(native.actors) != 0 || len(native.templates) != 1 || len(native.workers) != 0 {
 				t.Fatal("unsupported environment expansion created native resources")
 			}
-			if err := c.Get(t.Context(), journalKey(request.Key), &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
+			if err := c.Get(t.Context(), format.Key(request.Key), &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
 				t.Fatalf("unsupported expansion created an allocation journal: %v", err)
 			}
 		})
@@ -138,7 +138,7 @@ func TestNativePreservesResolvedEnvironmentLiterals(t *testing.T) {
 		t.Fatal(err)
 	}
 	ready(t, c, native, request)
-	_, record, err := driver(c, native).read(t.Context(), request.Key)
+	_, record, err := driver(c, native).Read(t.Context(), request.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +182,7 @@ func TestNativeRejectsKubernetesCommandExpansionBeforeEffects(t *testing.T) {
 				if native.boots != 0 || len(native.actors) != 0 || len(native.templates) != 1 || len(native.workers) != 0 {
 					t.Fatal("unsupported command expansion created native resources")
 				}
-				if err := c.Get(t.Context(), journalKey(request.Key), &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
+				if err := c.Get(t.Context(), format.Key(request.Key), &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
 					t.Fatalf("unsupported expansion created an allocation journal: %v", err)
 				}
 			})
