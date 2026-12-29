@@ -1,12 +1,18 @@
 package substrate
 
 import (
+	"context"
+	"errors"
 	"testing"
 
+	api "github.com/orka-agents/orka-workspace/api/v1alpha1"
 	"github.com/orka-agents/orka-workspace/providers/internal/kit"
 	"github.com/orka-agents/orka-workspace/providers/internal/kit/kittest"
+	pb "github.com/orka-agents/orka-workspace/providers/substrate/nativepb"
 	sdk "github.com/orka-agents/orka-workspace/sdk"
+	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
+	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
@@ -28,6 +34,10 @@ func TestProviderContract(t *testing.T) {
 				if len(native.actors) != 0 || len(native.workers) != 0 || len(native.templates) != 1 {
 					t.Fatal("created native resources")
 				}
+				pods := &corev1.PodList{}
+				if err := c.List(t.Context(), pods); err != nil || len(pods.Items) != 0 {
+					t.Fatalf("created compute: %d Pods, %v", len(pods.Items), err)
+				}
 			},
 		}
 		f.WaitReady = func(t *testing.T) {
@@ -41,6 +51,64 @@ func TestProviderContract(t *testing.T) {
 		}
 		return f
 	})
+}
+
+// workerless never assigns a worker.
+type workerless struct{ *nativeFixture }
+
+func (workerless) ListWorkers(context.Context, *pb.ListWorkersRequest, ...grpc.CallOption) (*pb.ListWorkersResponse, error) {
+	return &pb.ListWorkersResponse{}, nil
+}
+
+func TestUnassignedWorkerIsProvisionedButNotReady(t *testing.T) {
+	c, native, request := fixture(t, false)
+	r := &ExecutionWorkspaceReconciler{Client: c, Control: workerless{native}, Config: Config{RouterEndpoint: fixtureRouter}, challengeClient: native}
+	for range 12 {
+		if _, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: kit.WorkspaceKey(request.Key)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	conditions := kittest.Workspace(t, c, request.Key).Status.Conditions
+	if !sdk.ConditionIsTrue(conditions, string(api.ConditionWorkspaceProvisioned)) {
+		t.Fatal("a durable allocation without a worker is not Provisioned")
+	}
+	if sdk.ConditionIsTrue(conditions, string(api.ConditionWorkspaceDataPlaneReady)) {
+		t.Fatal("an unassigned worker claimed data-plane readiness")
+	}
+}
+
+func TestObserveReportsAbsentAllocation(t *testing.T) {
+	c, native, request := fixture(t, false)
+	key := request.Key
+	key.Name = "absent"
+	if _, err := driver(c, native).Observe(t.Context(), key); !errors.Is(err, sdk.ErrNotFound) {
+		t.Fatalf("absent workspace and journal: %v", err)
+	}
+}
+
+func TestObserveRequiresExactAnchorReference(t *testing.T) {
+	for _, field := range []string{"journalName", "journalNamespace", "journalUID"} {
+		t.Run(field, func(t *testing.T) {
+			c, native, request := fixture(t, false)
+			ready(t, c, native, request)
+			d := driver(c, native)
+			cm, record, err := d.Read(t.Context(), request.Key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			anchor, err := d.anchor(t.Context(), cm, record)
+			if err != nil || anchor == nil {
+				t.Fatalf("read anchor: %v", err)
+			}
+			anchor.Data[field] = "another"
+			if err := c.Update(t.Context(), anchor); err != nil {
+				t.Fatal(err)
+			}
+			if observed, err := d.Observe(t.Context(), request.Key); !errors.Is(err, sdk.ErrStaleIdentity) {
+				t.Fatalf("changed anchor stayed %q: %v", observed.State, err)
+			}
+		})
+	}
 }
 
 // Retained data outlives the release that captured it. Its records must stay

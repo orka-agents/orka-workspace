@@ -149,6 +149,9 @@ type Format[R any, P RecordPointer[R]] struct {
 	// Marker is the workspace annotation value that requires this journal,
 	// empty while the journal has no API-assigned identity.
 	Marker func(*corev1.ConfigMap, P) string
+	// MarkedReads refuses any read the workspace's marker contradicts, for a
+	// provider without a stronger native proof of a settled record.
+	MarkedReads bool
 	// Issued, when set, reports native creation intent, after which the
 	// workspace's marker must exist.
 	Issued func(P) bool
@@ -230,7 +233,18 @@ func (f Format[R, P]) Decode(cm *corev1.ConfigMap, validate func(P) error) (reco
 
 // Read returns the current journal of an allocation.
 func (j Journal[R, P]) Read(ctx context.Context, key sdk.AllocationKey) (*corev1.ConfigMap, P, error) {
-	return j.ReadAt(ctx, key, j.Key(key), nil)
+	cm, record, err := j.ReadAt(ctx, key, j.Key(key), nil)
+	if err != nil || !j.MarkedReads {
+		return cm, record, err
+	}
+	workspace, err := Workspace(ctx, j.Client, key)
+	if err == nil {
+		err = j.Marked(workspace, cm, record)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return cm, record, nil
 }
 
 // ReadAt returns a named journal of an allocation, checked by validate.

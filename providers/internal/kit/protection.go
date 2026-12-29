@@ -123,7 +123,8 @@ func (j Journal[R, P]) verifyRetired(ctx context.Context, record *Record) error 
 	if !record.retired() {
 		return fmt.Errorf("historical allocation journal has no exact termination evidence")
 	}
-	_, current, err := j.Read(ctx, record.Request.Key)
+	// The workspace may already be gone.
+	_, current, err := j.ReadAt(ctx, record.Request.Key, j.Key(record.Request.Key), nil)
 	if err != nil || !current.Common().cleanupComplete() {
 		return fmt.Errorf("historical journal's allocation still requires physical cleanup (current journal: %v)", err)
 	}

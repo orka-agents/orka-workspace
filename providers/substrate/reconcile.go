@@ -102,8 +102,12 @@ func (p *pass) done() {
 }
 
 // Observe checks the journal marker on the workspace this pass already read.
-func (p *pass) Observe(ctx context.Context, _ sdk.AllocationKey) (sdk.AllocationObservation, error) {
-	cm, record, observed, err := p.observe(ctx, p.workspace)
+func (p *pass) Observe(ctx context.Context, key sdk.AllocationKey) (sdk.AllocationObservation, error) {
+	cm, record, err := p.Read(ctx, key)
+	if err != nil {
+		return sdk.AllocationObservation{}, err
+	}
+	observed, err := p.observe(ctx, p.workspace, cm, record)
 	if err == nil {
 		p.cm, p.record, p.observed = cm, record, observed
 	}

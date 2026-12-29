@@ -47,8 +47,9 @@ var format = kit.Format[journalRecord, *journalRecord]{
 	Marker: func(_ *corev1.ConfigMap, record *journalRecord) string {
 		return record.Observation.Identity.AllocationID
 	},
-	Validate: validateJournalRecord,
-	Upgrade:  disclaimCoreCredentials,
+	MarkedReads: true,
+	Validate:    validateJournalRecord,
+	Upgrade:     disclaimCoreCredentials,
 }
 
 func journals(c client.Client) store { return store{Client: c, Format: format} }
@@ -140,19 +141,12 @@ func (d *Lifecycle) admitted(ctx context.Context, request sdk.WorkloadRequest) e
 
 // Observe implements sdk.Lifecycle.
 func (d *Lifecycle) Observe(ctx context.Context, key sdk.AllocationKey) (sdk.AllocationObservation, error) {
-	cm, record, err := d.Read(ctx, key)
+	_, record, err := d.Read(ctx, key)
 	if errors.Is(err, sdk.ErrNotFound) {
 		// A lost journal is unknown native state, not an absent allocation.
 		err = cmp.Or(d.ProveNoAllocation(ctx, key), err)
 	}
 	if err != nil {
-		return sdk.AllocationObservation{}, err
-	}
-	workspace, err := kit.Workspace(ctx, d.Client, key)
-	if err != nil {
-		return sdk.AllocationObservation{}, err
-	}
-	if err := d.Marked(workspace, cm, record); err != nil {
 		return sdk.AllocationObservation{}, err
 	}
 	switch {

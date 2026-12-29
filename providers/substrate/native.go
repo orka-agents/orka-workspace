@@ -218,7 +218,10 @@ func (d *Lifecycle) verifyInfrastructure(ctx context.Context, cm *corev1.ConfigM
 	if err != nil {
 		return err
 	}
-	if anchor == nil || record.Anchor.UID == "" || anchor.DeletionTimestamp != nil {
+	// Serving requires the whole journal reference; cleanup of a known UID
+	// tolerates a changed name.
+	if anchor == nil || record.Anchor.UID == "" || anchor.DeletionTimestamp != nil ||
+		anchor.Data["journalName"] != cm.Name || anchor.Data["journalNamespace"] != cm.Namespace {
 		return sdk.ErrStaleIdentity
 	}
 	pool, err := d.runtimePool(ctx, record)

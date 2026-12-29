@@ -423,28 +423,26 @@ func verifyCreatedActorSnapshots(record *journalRecord, actor *pb.Actor) error {
 
 // Observe implements sdk.Lifecycle.
 func (d *Lifecycle) Observe(ctx context.Context, key sdk.AllocationKey) (sdk.AllocationObservation, error) {
+	cm, record, err := d.Read(ctx, key)
+	if err != nil {
+		return sdk.AllocationObservation{}, err
+	}
 	workspace, err := kit.Workspace(ctx, d.Client, key)
 	if err != nil {
 		return sdk.AllocationObservation{}, err
 	}
-	_, _, observed, err := d.observe(ctx, workspace)
-	return observed, err
+	return d.observe(ctx, workspace, cm, record)
 }
 
-// observe also returns the journal it verified against native state.
-func (d *Lifecycle) observe(ctx context.Context, workspace *api.ExecutionWorkspace) (*corev1.ConfigMap, *journalRecord, sdk.AllocationObservation, error) {
-	cm, record, err := d.Read(ctx, kit.KeyOf(workspace))
-	if err != nil {
-		return nil, nil, sdk.AllocationObservation{}, err
-	}
+// observe verifies a journal against its workspace and native state.
+func (d *Lifecycle) observe(ctx context.Context, workspace *api.ExecutionWorkspace, cm *corev1.ConfigMap, record *journalRecord) (sdk.AllocationObservation, error) {
 	if err := d.Marked(workspace, cm, record); err != nil {
-		return nil, nil, sdk.AllocationObservation{}, err
+		return sdk.AllocationObservation{}, err
 	}
 	if !record.Live() {
-		return cm, record, record.Observation, nil
+		return record.Observation, nil
 	}
-	observed, err := d.observeReady(ctx, cm, record)
-	return cm, record, observed, err
+	return d.observeReady(ctx, cm, record)
 }
 
 // StopInstance implements sdk.Lifecycle.

@@ -49,22 +49,25 @@ func TestLifecycleConformance(t *testing.T) {
 	}
 }
 
-// unrepeatable completes an operation once and rejects its retry, as a provider
-// that cannot recover a lost response would.
+// unrepeatable completes an operation after a number of calls and rejects any
+// further one, as a provider that cannot recover a lost response would.
 type unrepeatable struct {
 	*Lifecycle
-	completed map[string]bool
 	operation string
+	completes int
+	calls     *int
 }
 
 func (u unrepeatable) once(operation string, observed workspaceprovider.AllocationObservation, err error) (workspaceprovider.AllocationObservation, error) {
 	if operation != u.operation || err != nil {
 		return observed, err
 	}
-	if u.completed[operation] {
+	switch *u.calls++; {
+	case *u.calls < u.completes:
+		observed.State = workspaceprovider.AllocationPending
+	case *u.calls > u.completes:
 		return workspaceprovider.AllocationObservation{}, fmt.Errorf("%s cannot be repeated", operation)
 	}
-	u.completed[operation] = observed.State == workspaceprovider.AllocationStopped || observed.State == workspaceprovider.AllocationDeleted
 	return observed, nil
 }
 
@@ -80,16 +83,18 @@ func (u unrepeatable) DeleteAllocation(ctx context.Context, key workspaceprovide
 
 func TestConformanceRejectsUnrepeatableRetirement(t *testing.T) {
 	for _, operation := range []string{"stop", "delete"} {
-		t.Run(operation, func(t *testing.T) {
-			c, request := fixture(t)
-			completed := map[string]bool{}
-			err := conformance.Check(t.Context(), func() workspaceprovider.Lifecycle {
-				return unrepeatable{New(c), completed, operation}
-			}, request)
-			if err == nil || !strings.Contains(err.Error(), operation+" cannot be repeated") {
-				t.Fatalf("a provider that cannot repeat %s passed conformance: %v", operation, err)
-			}
-		})
+		for completes := range 2 {
+			t.Run(fmt.Sprintf("%s completed by call %d", operation, completes+1), func(t *testing.T) {
+				c, request := fixture(t)
+				calls := 0
+				err := conformance.Check(t.Context(), func() workspaceprovider.Lifecycle {
+					return unrepeatable{New(c), operation, completes + 1, &calls}
+				}, request)
+				if err == nil || !strings.Contains(err.Error(), operation+" cannot be repeated") {
+					t.Fatalf("a provider that cannot repeat %s passed conformance: %v", operation, err)
+				}
+			})
+		}
 	}
 }
 
