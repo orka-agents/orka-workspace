@@ -69,12 +69,13 @@ var format = kit.Format[journalRecord, *journalRecord]{
 	Identity: func(key sdk.AllocationKey) string {
 		return key.Namespace + "\x00" + key.Name + "\x00" + string(key.WorkspaceUID) + "\x00" + string(key.ProviderUID)
 	},
-	Labels:   labels,
-	Selector: selector,
-	Marker:   func(cm *corev1.ConfigMap, _ *journalRecord) string { return kit.UIDMarker(cm) },
-	Issued:   func(record *journalRecord) bool { return record.Anchor.CreateIssued },
-	Validate: validateJournalRecord,
-	Evidence: proveNoAnchor,
+	Labels:      labels,
+	Selector:    selector,
+	Marker:      func(cm *corev1.ConfigMap, _ *journalRecord) string { return kit.UIDMarker(cm) },
+	MarkedReads: true,
+	Issued:      func(record *journalRecord) bool { return record.Anchor.CreateIssued },
+	Validate:    validateJournalRecord,
+	Evidence:    proveNoAnchor,
 }
 
 func journals(c client.Client) store { return store{Client: c, Format: format} }

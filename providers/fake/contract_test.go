@@ -1,7 +1,6 @@
 package fake
 
 import (
-	"errors"
 	"reflect"
 	"testing"
 	"time"
@@ -90,38 +89,8 @@ func TestGenericFixtureConditionsDoNotClaimRuntimeOrCredentialEvidence(t *testin
 	}
 }
 
-// A tombstone proves nothing about the allocation its workspace requires when
-// the workspace's marker names another one.
 func TestSettledJournalRequiresItsWorkspaceMarker(t *testing.T) {
-	f := statusOnlyFixture(t)
-	f.Reconcile(t)
-	workspace := f.Workspace(t)
-	identity := workspace.Status.Allocation.Identity
-	workspace.Spec.DesiredState = api.ExecutionWorkspaceDesiredDeleted
-	workspace.Spec.Retirement = &api.WorkloadRetirement{Sequence: f.Request.Sequence, Identity: identity, Action: api.WorkloadRetirementDelete}
-	workspace.Generation++
-	if err := f.Client.Update(t.Context(), workspace); err != nil {
-		t.Fatal(err)
-	}
-	f.Reconcile(t)
-	workspace = f.AssertConditions(t, metav1.ConditionFalse, metav1.ConditionTrue)
-	workspace.Annotations[FakeWorkspaceControllerName+"/journal-required"] = "fake-another"
-	if err := f.Client.Update(t.Context(), workspace); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.Pass(t); !errors.Is(err, sdk.ErrStaleIdentity) {
-		t.Fatalf("cleanup accepted another allocation's journal: %v", err)
-	}
-	f.AssertConditions(t, metav1.ConditionUnknown, metav1.ConditionFalse)
-	driver := New(f.Client)
-	_, ensure := driver.EnsureAllocation(t.Context(), f.Request)
-	_, stop := driver.StopInstance(t.Context(), f.Request.Key, identity)
-	_, remove := driver.DeleteAllocation(t.Context(), f.Request.Key, identity, workspace.Spec.Lifecycle.DeletionPolicy)
-	for operation, err := range map[string]error{"ensure": ensure, "stop": stop, "delete": remove} {
-		if !errors.Is(err, sdk.ErrStaleIdentity) {
-			t.Fatalf("%s replayed another allocation's tombstone: %v", operation, err)
-		}
-	}
+	kittest.SettledJournalRequiresMarker(t, statusOnlyFixture(t))
 }
 
 func TestDisabledProviderGenericFixtureWithdrawsReadinessWithOptionalWorkload(t *testing.T) {

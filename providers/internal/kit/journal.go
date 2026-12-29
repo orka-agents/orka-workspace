@@ -149,8 +149,8 @@ type Format[R any, P RecordPointer[R]] struct {
 	// Marker is the workspace annotation value that requires this journal,
 	// empty while the journal has no API-assigned identity.
 	Marker func(*corev1.ConfigMap, P) string
-	// MarkedReads refuses any read the workspace's marker contradicts, for a
-	// provider without a stronger native proof of a settled record.
+	// MarkedReads refuses any read the workspace's marker contradicts. Settled
+	// records skip Require, which would protect a released journal again.
 	MarkedReads bool
 	// Issued, when set, reports native creation intent, after which the
 	// workspace's marker must exist.

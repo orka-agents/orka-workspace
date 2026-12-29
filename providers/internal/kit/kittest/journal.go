@@ -387,3 +387,44 @@ func journalReleaseKeepsTombstoneWhileWorkspaceIsRetained[R any, P kit.RecordPoi
 		t.Fatalf("released journal withdrew deletion evidence: %#v", workspace.Status)
 	}
 }
+
+// SettledJournalRequiresMarker checks a provider with MarkedReads: a tombstone
+// proves nothing about the allocation its workspace requires when the
+// workspace's marker names another journal.
+func SettledJournalRequiresMarker[R any, P kit.RecordPointer[R]](t *testing.T, f *Fixture[R, P]) {
+	t.Helper()
+	f.Reconcile(t)
+	workspace := f.Workspace(t)
+	identity := workspace.Status.Allocation.Identity
+	workspace.Spec.DesiredState = api.ExecutionWorkspaceDesiredDeleted
+	workspace.Spec.Retirement = &api.WorkloadRetirement{Sequence: f.Request.Sequence, Identity: identity, Action: api.WorkloadRetirementDelete}
+	workspace.Generation++
+	if err := f.Client.Update(t.Context(), workspace); err != nil {
+		t.Fatal(err)
+	}
+	for range 25 {
+		f.Reconcile(t)
+		if sdk.ConditionIsTrue(f.Workspace(t).Status.Conditions, string(api.ConditionWorkspaceFinalized)) {
+			break
+		}
+	}
+	workspace = f.AssertConditions(t, metav1.ConditionFalse, metav1.ConditionTrue)
+	workspace.Annotations[f.Journals(f.Client).Controller+"/journal-required"] = "another"
+	if err := f.Client.Update(t.Context(), workspace); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Pass(t); !errors.Is(err, sdk.ErrStaleIdentity) {
+		t.Fatalf("cleanup accepted another allocation's journal: %v", err)
+	}
+	f.AssertConditions(t, metav1.ConditionUnknown, metav1.ConditionFalse)
+	driver := f.Lifecycle(f.Client)
+	_, observe := driver.Observe(t.Context(), f.Request.Key)
+	_, ensure := driver.EnsureAllocation(t.Context(), f.Request)
+	_, stop := driver.StopInstance(t.Context(), f.Request.Key, identity)
+	_, remove := driver.DeleteAllocation(t.Context(), f.Request.Key, identity, workspace.Spec.Lifecycle.DeletionPolicy)
+	for operation, err := range map[string]error{"observe": observe, "ensure": ensure, "stop": stop, "delete": remove} {
+		if !errors.Is(err, sdk.ErrStaleIdentity) {
+			t.Fatalf("%s replayed another allocation's tombstone: %v", operation, err)
+		}
+	}
+}
